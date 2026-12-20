@@ -17,7 +17,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 **Response `200 OK`:**
 ```json
 {
-  "version": "1.2.0",
+  "version": "1.3.2",
   "uptimeSeconds": 342,
   "daemonState": "idle",
   "simulatorRunning": true,

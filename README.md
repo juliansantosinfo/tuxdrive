@@ -1,6 +1,6 @@
 # TuxDrive
 
-Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.2.0`, open-source, licença MIT).
+Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.3.2`, open-source, licença MIT).
 
 ---
 
@@ -114,7 +114,7 @@ Você pode mover a pasta local de uma conta já conectada sem perder dados nem q
 ## Instalação Linux
 
 - **Modo usuário (sem `sudo`):** `./packaging/install.sh --user`
-- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.2.0_amd64.deb`
+- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.3.2_amd64.deb`
 - **Serviço systemd:** `tuxdrive service install`
 
 ---
@@ -124,7 +124,7 @@ Você pode mover a pasta local de uma conta já conectada sem perder dados nem q
 O workflow [release.yml](.github/workflows/release.yml) automatiza testes, empacotamento e publicação no GitHub Releases:
 
 1. No repositório GitHub, cadastre os dois *Repository Secrets*: `TUXDRIVE_OAUTH_CLIENT_ID` e `TUXDRIVE_OAUTH_CLIENT_SECRET`.
-2. Crie e envie uma tag `v*` (ex.: `git tag v1.2.0 && git push origin v1.2.0`) ou dispare manualmente via `workflow_dispatch`.
+2. Crie e envie uma tag `v*` (ex.: `git tag v1.3.2 && git push origin v1.3.2`) ou dispare manualmente via `workflow_dispatch`.
 3. O pipeline executa `npm test` (Web) e `go test -race` (Go), injeta os segredos no binário via `-ldflags`, valida `SHA256SUMS` e publica `dist/tuxdrive`, `dist/tuxdrive_<versao>_amd64.deb` e `dist/SHA256SUMS` no GitHub Releases.
 
 Para compilar localmente já com as credenciais embutidas:

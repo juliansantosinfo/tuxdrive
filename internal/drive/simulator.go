@@ -50,20 +50,32 @@ type InjectChangeRequest struct {
 	Content         string `json:"content"`
 }
 
+type simResumableSession struct {
+	id           string
+	accountEmail string
+	isUpdate     bool
+	fileID       string
+	meta         uploadMeta
+	buf          []byte
+	totalSize    int64
+}
+
 // Simulator is an in-memory Google Drive REST API v3 server for deterministic local runs and E2E tests.
 type Simulator struct {
-	mu       sync.Mutex
-	accounts map[string]*simAccountState
-	idSeq    atomic.Int64
-	srv      *http.Server
-	ln       net.Listener
-	Addr     string
+	mu                sync.Mutex
+	accounts          map[string]*simAccountState
+	resumableSessions map[string]*simResumableSession
+	idSeq             atomic.Int64
+	srv               *http.Server
+	ln                net.Listener
+	Addr              string
 }
 
 // NewSimulator creates a new Local Drive v3 Simulator.
 func NewSimulator() *Simulator {
 	return &Simulator{
-		accounts: make(map[string]*simAccountState),
+		accounts:          make(map[string]*simAccountState),
+		resumableSessions: make(map[string]*simResumableSession),
 	}
 }
 
@@ -85,6 +97,7 @@ func (s *Simulator) Start(addr string) error {
 	mux.HandleFunc("/drive/v3/files/", s.handleFilesByID)
 	mux.HandleFunc("/upload/drive/v3/files", s.handleUploadNew)
 	mux.HandleFunc("/upload/drive/v3/files/", s.handleUploadUpdate)
+	mux.HandleFunc("/upload/drive/v3/resumable/", s.handleUploadResumable)
 	mux.HandleFunc("/drive/v3/drives", s.handleDrives)
 	mux.HandleFunc("/drive/v3/changes/startPageToken", s.handleStartPageToken)
 	mux.HandleFunc("/drive/v3/changes", s.handleChanges)
@@ -586,6 +599,10 @@ func (s *Simulator) handleExport(w http.ResponseWriter, r *http.Request, fileID 
 }
 
 func (s *Simulator) handleUploadNew(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("uploadType") == "resumable" {
+		s.startResumableSession(w, r, false, "")
+		return
+	}
 	meta, data, err := parseMultipartUpload(r)
 	if err != nil {
 		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -593,6 +610,34 @@ func (s *Simulator) handleUploadNew(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	acc := s.accountFromReq(r)
+	out := s.commitUploadedNewFile(acc, meta, data)
+	s.mu.Unlock()
+	writeSimJSON(w, http.StatusOK, out)
+}
+
+func (s *Simulator) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
+	fileID := strings.TrimPrefix(r.URL.Path, "/upload/drive/v3/files/")
+	if r.URL.Query().Get("uploadType") == "resumable" {
+		s.startResumableSession(w, r, true, fileID)
+		return
+	}
+	meta, data, err := parseMultipartUpload(r)
+	if err != nil {
+		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	s.mu.Lock()
+	acc := s.accountFromReq(r)
+	out, ok := s.commitUploadedFileUpdate(acc, fileID, meta, data)
+	s.mu.Unlock()
+	if !ok {
+		writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+		return
+	}
+	writeSimJSON(w, http.StatusOK, out)
+}
+
+func (s *Simulator) commitUploadedNewFile(acc *simAccountState, meta uploadMeta, data []byte) map[string]any {
 	parentID := "root"
 	if len(meta.Parents) > 0 {
 		parentID = meta.Parents[0]
@@ -600,25 +645,13 @@ func (s *Simulator) handleUploadNew(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	sf := s.seedFile(acc, "sim_file", meta.Name, parentID, meta.DriveID, meta.MimeType, data, false, now)
 	s.recordChange(acc, sf.meta.ID, false, sf.meta)
-	out := toRawSimFile(sf.meta)
-	s.mu.Unlock()
-	writeSimJSON(w, http.StatusOK, out)
+	return toRawSimFile(sf.meta)
 }
 
-func (s *Simulator) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
-	fileID := strings.TrimPrefix(r.URL.Path, "/upload/drive/v3/files/")
-	meta, data, err := parseMultipartUpload(r)
-	if err != nil {
-		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	s.mu.Lock()
-	acc := s.accountFromReq(r)
+func (s *Simulator) commitUploadedFileUpdate(acc *simAccountState, fileID string, meta uploadMeta, data []byte) (map[string]any, bool) {
 	sf, ok := acc.files[fileID]
 	if !ok {
-		s.mu.Unlock()
-		writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
-		return
+		return nil, false
 	}
 	if meta.Name != "" {
 		sf.meta.Name = meta.Name
@@ -634,9 +667,218 @@ func (s *Simulator) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 	sf.meta.ModifiedTime = time.Now().UTC().Format(time.RFC3339)
 	sf.meta.Trashed = false
 	s.recordChange(acc, sf.meta.ID, false, sf.meta)
-	out := toRawSimFile(sf.meta)
+	return toRawSimFile(sf.meta), true
+}
+
+const (
+	maxSimMetaBytes  = int64(1 << 20)  // 1 MiB
+	maxSimChunkBytes = int64(16 << 20) // 16 MiB
+	maxSimFileBytes  = int64(64 << 20) // 64 MiB
+)
+
+func (s *Simulator) startResumableSession(w http.ResponseWriter, r *http.Request, isUpdate bool, fileID string) {
+	var meta uploadMeta
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, maxSimMetaBytes)
+		if err := json.NewDecoder(limited).Decode(&meta); err != nil && err != io.EOF {
+			writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid metadata JSON: " + err.Error()})
+			return
+		}
+	}
+	totalSize := int64(-1)
+	if cl := strings.TrimSpace(r.Header.Get("X-Upload-Content-Length")); cl != "" {
+		if parsed, err := strconv.ParseInt(cl, 10, 64); err == nil && parsed >= 0 {
+			if parsed > maxSimFileBytes {
+				writeSimJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds simulator limit"})
+				return
+			}
+			totalSize = parsed
+		}
+	}
+
+	s.mu.Lock()
+	acc := s.accountFromReq(r)
+	if isUpdate {
+		if _, ok := acc.files[fileID]; !ok {
+			s.mu.Unlock()
+			writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+			return
+		}
+	}
+	if s.resumableSessions == nil {
+		s.resumableSessions = make(map[string]*simResumableSession)
+	}
+	sessID := fmt.Sprintf("sess_%d", s.idSeq.Add(1))
+	s.resumableSessions[sessID] = &simResumableSession{
+		id:           sessID,
+		accountEmail: acc.email,
+		isUpdate:     isUpdate,
+		fileID:       fileID,
+		meta:         meta,
+		totalSize:    totalSize,
+	}
 	s.mu.Unlock()
-	writeSimJSON(w, http.StatusOK, out)
+
+	w.Header().Set("Location", "/upload/drive/v3/resumable/"+sessID)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Simulator) handleUploadResumable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	sessID := strings.TrimPrefix(r.URL.Path, "/upload/drive/v3/resumable/")
+	cr := strings.TrimSpace(r.Header.Get("Content-Range"))
+
+	s.mu.Lock()
+	acc := s.accountFromReq(r)
+	sess, ok := s.resumableSessions[sessID]
+	if !ok {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "upload session not found"})
+		return
+	}
+	if sess.accountEmail != acc.email {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusForbidden, map[string]any{"error": "upload session belongs to another account"})
+		return
+	}
+
+	if strings.HasPrefix(cr, "bytes */") {
+		totalStr := strings.TrimPrefix(cr, "bytes */")
+		if totalStr != "*" {
+			if total, err := strconv.ParseInt(totalStr, 10, 64); err == nil && total == int64(len(sess.buf)) {
+				var out map[string]any
+				found := true
+				if sess.isUpdate {
+					out, found = s.commitUploadedFileUpdate(acc, sess.fileID, sess.meta, sess.buf)
+				} else {
+					out = s.commitUploadedNewFile(acc, sess.meta, sess.buf)
+				}
+				delete(s.resumableSessions, sessID)
+				s.mu.Unlock()
+				if !found {
+					writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+					return
+				}
+				writeSimJSON(w, http.StatusOK, out)
+				return
+			}
+		}
+		if len(sess.buf) > 0 {
+			w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(sess.buf)-1))
+		}
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusPermanentRedirect)
+		return
+	}
+	s.mu.Unlock()
+
+	chunkData, err := io.ReadAll(io.LimitReader(r.Body, maxSimChunkBytes+1))
+	if err != nil {
+		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if int64(len(chunkData)) > maxSimChunkBytes {
+		writeSimJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds simulator limit"})
+		return
+	}
+
+	start, end, total, hasTotal, okCR := parseContentRangeHeader(cr)
+	if !okCR {
+		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or missing Content-Range"})
+		return
+	}
+	if end-start+1 != int64(len(chunkData)) {
+		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": "Content-Range length mismatch"})
+		return
+	}
+
+	s.mu.Lock()
+	acc = s.accountFromReq(r)
+	sess, ok = s.resumableSessions[sessID]
+	if !ok {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "upload session not found"})
+		return
+	}
+	if sess.accountEmail != acc.email {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusForbidden, map[string]any{"error": "upload session belongs to another account"})
+		return
+	}
+	if start > int64(len(sess.buf)) {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusBadRequest, map[string]any{"error": "out-of-order chunk offset"})
+		return
+	}
+	if start+int64(len(chunkData)) > maxSimFileBytes {
+		s.mu.Unlock()
+		writeSimJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "accumulated upload exceeds simulator limit"})
+		return
+	}
+
+	overlap := int64(len(sess.buf)) - start
+	if overlap < int64(len(chunkData)) {
+		sess.buf = append(sess.buf, chunkData[overlap:]...)
+	}
+	if hasTotal {
+		sess.totalSize = total
+	}
+
+	if sess.totalSize >= 0 && int64(len(sess.buf)) >= sess.totalSize {
+		var out map[string]any
+		found := true
+		if sess.isUpdate {
+			out, found = s.commitUploadedFileUpdate(acc, sess.fileID, sess.meta, sess.buf)
+		} else {
+			out = s.commitUploadedNewFile(acc, sess.meta, sess.buf)
+		}
+		delete(s.resumableSessions, sessID)
+		s.mu.Unlock()
+		if !found {
+			writeSimJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+			return
+		}
+		writeSimJSON(w, http.StatusOK, out)
+		return
+	}
+
+	if len(sess.buf) > 0 {
+		w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(sess.buf)-1))
+	}
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusPermanentRedirect)
+}
+
+func parseContentRangeHeader(hdr string) (start, end, total int64, hasTotal, ok bool) {
+	hdr = strings.TrimSpace(hdr)
+	if !strings.HasPrefix(hdr, "bytes ") {
+		return 0, 0, 0, false, false
+	}
+	rest := strings.TrimPrefix(hdr, "bytes ")
+	slashParts := strings.SplitN(rest, "/", 2)
+	if len(slashParts) != 2 {
+		return 0, 0, 0, false, false
+	}
+	dashParts := strings.SplitN(slashParts[0], "-", 2)
+	if len(dashParts) != 2 {
+		return 0, 0, 0, false, false
+	}
+	sVal, err1 := strconv.ParseInt(strings.TrimSpace(dashParts[0]), 10, 64)
+	eVal, err2 := strconv.ParseInt(strings.TrimSpace(dashParts[1]), 10, 64)
+	if err1 != nil || err2 != nil || sVal < 0 || eVal < sVal {
+		return 0, 0, 0, false, false
+	}
+	if slashParts[1] != "*" {
+		tVal, err3 := strconv.ParseInt(strings.TrimSpace(slashParts[1]), 10, 64)
+		if err3 != nil || tVal < 0 {
+			return 0, 0, 0, false, false
+		}
+		return sVal, eVal, tVal, true, true
+	}
+	return sVal, eVal, 0, false, true
 }
 
 type uploadMeta struct {
