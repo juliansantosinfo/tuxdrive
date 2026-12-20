@@ -79,6 +79,15 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) (retErr erro
 	}
 
 	_ = e.Store.UpdateAccountStatus(acc.ID, "syncing", "")
+	defer func() {
+		if r := recover(); r != nil {
+			_ = e.Store.UpdateAccountStatus(acc.ID, "error", fmt.Sprintf("panic na sincronização: %v", r))
+			panic(r)
+		}
+		if latest, gErr := e.Store.GetAccount(acc.ID); gErr == nil && latest.Status == "syncing" {
+			_ = e.Store.UpdateAccountStatus(acc.ID, "active", "")
+		}
+	}()
 	e.Events.Publish(Event{
 		Type:        "sync_progress",
 		AccountID:   acc.ID,
@@ -481,7 +490,7 @@ func (e *Engine) buildRemoteSnapshot(ctx context.Context, client drive.Client, a
 		return false
 	}
 
-	allFiles, err := client.ListFiles(ctx, "trashed = false", 500)
+	allFiles, err := client.ListFiles(ctx, "trashed = false", 1000)
 	if err != nil {
 		return nil, err
 	}

@@ -139,7 +139,11 @@ func (e *Engine) Start(ctx context.Context) {
 	accounts, err := e.Store.ListAccounts()
 	if err == nil {
 		for _, acc := range accounts {
-			if acc.Status == "active" || acc.Status == "syncing" {
+			if acc.Status == "syncing" {
+				_ = e.Store.UpdateAccountStatus(acc.ID, "active", "")
+				acc.Status = "active"
+			}
+			if acc.Status == "active" {
 				e.StartWatcher(ctx, acc)
 			}
 		}

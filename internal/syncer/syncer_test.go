@@ -690,3 +690,32 @@ func TestIncrementalChangesAPIAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback to full snapshot on ListChanges error, got usedInc=%v len=%d err=%v", usedInc, len(nodes), err)
 	}
 }
+
+func TestStartRecoversStaleSyncingAccount(t *testing.T) {
+	eng, sim, tmp := setupTestEngine(t)
+	acc := addSimAccount(t, eng, sim, "acc_stale", "stale@example.com", filepath.Join(tmp, "stale"), "shortcut")
+
+	// Simulate daemon crash/restart leaving account stuck in "syncing"
+	if err := eng.Store.UpdateAccountStatus(acc.ID, "syncing", ""); err != nil {
+		t.Fatalf("UpdateAccountStatus: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eng.Start(ctx)
+
+	got, err := eng.Store.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if got.Status != "active" {
+		t.Fatalf("expected Engine.Start to recover stale syncing account to active, got %q", got.Status)
+	}
+
+	// Verify SyncAllActive now executes on the recovered account
+	eng.SyncAllActive(ctx)
+	if m := eng.MetricsSnapshot(); m.SyncCyclesSuccess < 1 {
+		t.Fatalf("expected SyncAllActive to run at least 1 sync cycle, got %+v", m)
+	}
+}
