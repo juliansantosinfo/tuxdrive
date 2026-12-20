@@ -200,7 +200,7 @@ func (r rawDriveFile) toDriveFile() DriveFile {
 }
 
 func (c *HTTPClient) About(ctx context.Context) (AboutInfo, error) {
-	u := c.apiBase + "/about?fields=user(displayName,emailAddress,photoLink),storageQuota(usage,limit)"
+	u := c.apiBase + "/about?fields=user(displayName,emailAddress,photoLink),storageQuota(usage,limit,usageInDrive)"
 	resp, err := c.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	})
@@ -219,21 +219,24 @@ func (c *HTTPClient) About(ctx context.Context) (AboutInfo, error) {
 			PhotoLink    string `json:"photoLink"`
 		} `json:"user"`
 		StorageQuota struct {
-			Usage string `json:"usage"`
-			Limit string `json:"limit"`
+			Usage        string `json:"usage"`
+			UsageInDrive string `json:"usageInDrive"`
+			Limit        string `json:"limit"`
 		} `json:"storageQuota"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return AboutInfo{}, err
 	}
 	used, _ := strconv.ParseInt(raw.StorageQuota.Usage, 10, 64)
+	usedInDrive, _ := strconv.ParseInt(raw.StorageQuota.UsageInDrive, 10, 64)
 	limit, _ := strconv.ParseInt(raw.StorageQuota.Limit, 10, 64)
 	return AboutInfo{
-		Email:           raw.User.EmailAddress,
-		DisplayName:     raw.User.DisplayName,
-		AvatarURL:       raw.User.PhotoLink,
-		QuotaUsedBytes:  used,
-		QuotaTotalBytes: limit,
+		Email:                 raw.User.EmailAddress,
+		DisplayName:           raw.User.DisplayName,
+		AvatarURL:             raw.User.PhotoLink,
+		QuotaUsedBytes:        used,
+		QuotaUsedInDriveBytes: usedInDrive,
+		QuotaTotalBytes:       limit,
 	}, nil
 }
 

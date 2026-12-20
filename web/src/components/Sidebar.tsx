@@ -8,7 +8,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { Account, AccountStatus } from '../types/api';
-import { formatBytes, getInitials, quotaPercentage } from '../utils/format';
+import { formatQuotaDisplay, getInitials } from '../utils/format';
 
 interface SidebarProps {
   accounts: Account[];
@@ -91,7 +91,7 @@ export function Sidebar({
       <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2">
         {accounts.map((acc) => {
           const isSelected = acc.id === selectedAccountId;
-          const pct = quotaPercentage(acc.quotaUsedBytes, acc.quotaTotalBytes);
+          const quota = formatQuotaDisplay(acc.quotaUsedBytes, acc.quotaTotalBytes);
           const meta = getStatusMeta(acc.status);
           const StatusIcon = meta.Icon;
 
@@ -156,20 +156,20 @@ export function Sidebar({
 
                   <div className="mt-2">
                     <div className="mb-1 flex justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                      <span>{formatBytes(acc.quotaUsedBytes)}</span>
-                      <span>{formatBytes(acc.quotaTotalBytes)}</span>
+                      <span>{quota.left}</span>
+                      {quota.right && <span>{quota.right}</span>}
                     </div>
                     <div
                       role="progressbar"
                       aria-label={`Uso de armazenamento de ${acc.email}`}
-                      aria-valuenow={pct}
+                      aria-valuenow={quota.pct}
                       aria-valuemin={0}
                       aria-valuemax={100}
                       className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"
                     >
                       <div
                         className="h-full rounded-full bg-blue-600 transition-all dark:bg-blue-500"
-                        style={{ width: `${pct}%` }}
+                        style={{ width: `${quota.pct}%` }}
                       />
                     </div>
                   </div>

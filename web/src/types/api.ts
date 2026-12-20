@@ -97,6 +97,18 @@ export interface RelocateAccountResponse {
   mode: 'move' | 'fresh';
 }
 
+export interface DiskCheckResult {
+  resolvedPath: string;
+  checkedPath: string;
+  freeBytes: number;
+  totalBytes: number;
+  usedBytes: number;
+  driveRequiredBytes: number;
+  sufficient: boolean;
+  status: 'ok' | 'tight' | 'insufficient';
+  message: string;
+}
+
 export interface Account {
   id: string;
   email: string;

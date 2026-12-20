@@ -697,3 +697,73 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 		t.Fatalf("expected revert to builtin OAuth source, got %+v", settingsOut)
 	}
 }
+
+func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
+	h, tmp := setupTestServer(t)
+
+	// 1. GET /api/v1/system/disk-check for a non-existent child path
+	targetPath := filepath.Join(tmp, "new-folder", "MyDrive")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/disk-check?path="+url.QueryEscape(targetPath), nil)
+	req.Host = "127.0.0.1:8384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("system/disk-check failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sysDisk syncer.DiskCheckResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &sysDisk); err != nil {
+		t.Fatal(err)
+	}
+	if sysDisk.CheckedPath != tmp || sysDisk.FreeBytes <= 0 || sysDisk.DriveRequiredBytes != 0 || !sysDisk.Sufficient {
+		t.Fatalf("unexpected system/disk-check result: %+v", sysDisk)
+	}
+
+	// 2. Connect simulator account -> quota should already be populated immediately
+	startBody, _ := json.Marshal(map[string]any{
+		"provider":      "simulator",
+		"email":         "quotacheck@sim.local",
+		"localRootPath": filepath.Join(tmp, "quota-drive"),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start simulator failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startOut struct {
+		Account store.Account `json:"account"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startOut)
+	if startOut.Account.QuotaUsedBytes <= 0 || startOut.Account.QuotaTotalBytes <= 0 {
+		t.Fatalf("expected immediate quota after auth/start, got used=%d total=%d", startOut.Account.QuotaUsedBytes, startOut.Account.QuotaTotalBytes)
+	}
+
+	// 3. POST /api/v1/accounts/{id}/refresh-quota returns 200 with updated account
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+startOut.Account.ID+"/refresh-quota", nil)
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh-quota failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var refreshed store.Account
+	_ = json.Unmarshal(rec.Body.Bytes(), &refreshed)
+	if refreshed.QuotaUsedBytes <= 0 || refreshed.QuotaTotalBytes <= 0 {
+		t.Fatalf("expected positive quota from refresh-quota, got %+v", refreshed)
+	}
+
+	// 4. GET /api/v1/accounts/{id}/disk-check compares against account.QuotaUsedBytes
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/accounts/"+startOut.Account.ID+"/disk-check?path="+url.QueryEscape(targetPath), nil)
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("account disk-check failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var accDisk syncer.DiskCheckResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &accDisk)
+	if accDisk.DriveRequiredBytes != refreshed.QuotaUsedBytes || accDisk.CheckedPath != tmp {
+		t.Fatalf("expected driveRequiredBytes=%d and checkedPath=%s, got %+v", refreshed.QuotaUsedBytes, tmp, accDisk)
+	}
+}

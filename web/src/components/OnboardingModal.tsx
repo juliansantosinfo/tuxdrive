@@ -11,7 +11,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
-import type { Account, GlobalSettings, GoogleDocsMode } from '../types/api';
+import type { Account, DiskCheckResult, GlobalSettings, GoogleDocsMode } from '../types/api';
+import { formatBytes } from '../utils/format';
 import { parseGoogleCredentialsJson, readFileAsText } from '../utils/googleCredentials';
 import { Modal } from './Modal';
 
@@ -88,6 +89,7 @@ export function OnboardingModal({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [systemDiskCheck, setSystemDiskCheck] = useState<DiskCheckResult | null>(null);
 
   useEffect(() => {
     if (settings?.oauthClientId) {
@@ -105,6 +107,7 @@ export function OnboardingModal({
       setError('');
       setImportFeedback('');
       setLoading(false);
+      setSystemDiskCheck(null);
       return;
     }
 
@@ -153,6 +156,34 @@ export function OnboardingModal({
       window.clearInterval(timer);
     };
   }, [pendingSessionId, onConnected, onClose]);
+
+  // Check disk space for selected localRootPath with 400ms debounce
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = localRootPath.trim();
+    if (!trimmed) {
+      setSystemDiskCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api
+        .checkSystemDiskSpace(trimmed)
+        .then((res) => {
+          if (!cancelled && res && typeof res.freeBytes === 'number') {
+            setSystemDiskCheck(res);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setSystemDiskCheck(null);
+        });
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, localRootPath]);
 
   const handleSelectProvider = (next: 'google' | 'simulator') => {
     setProvider(next);
@@ -552,6 +583,12 @@ export function OnboardingModal({
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Seus arquivos do Drive ficarão salvos e acessíveis offline nesta pasta.
           </p>
+          {systemDiskCheck && (
+            <p className="mt-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              Espaço livre neste diretório: {formatBytes(systemDiskCheck.freeBytes)} de{' '}
+              {formatBytes(systemDiskCheck.totalBytes)}
+            </p>
+          )}
         </div>
 
         <div>

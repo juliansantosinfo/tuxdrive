@@ -84,6 +84,20 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		return err
 	}
 
+	// Fetch real quota immediately (non-fatal) so large accounts show usage before sync finishes.
+	if about, aboutErr := client.About(ctx); aboutErr == nil {
+		if qErr := e.Store.UpdateAccountQuota(acc.ID, about.QuotaUsedBytes, about.QuotaTotalBytes); qErr == nil {
+			if updatedAcc, getErr := e.Store.GetAccount(acc.ID); getErr == nil {
+				acc = updatedAcc
+				e.Events.Publish(Event{
+					Type:        "account_updated",
+					AccountID:   updatedAcc.ID,
+					DaemonState: e.DaemonState(),
+				})
+			}
+		}
+	}
+
 	settings, _, err := e.Store.GetSettings()
 	if err != nil {
 		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())

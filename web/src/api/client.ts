@@ -9,6 +9,7 @@ import type {
   Conflict,
   ConflictResolution,
   DaemonStatus,
+  DiskCheckResult,
   GlobalSettings,
   GlobalSettingsUpdate,
   InjectRemoteChangeRequest,
@@ -160,6 +161,19 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+
+  refreshAccountQuota: (accountId: string) =>
+    request<Account>(`/api/v1/accounts/${encodeURIComponent(accountId)}/refresh-quota`, {
+      method: 'POST',
+    }),
+
+  checkAccountDiskSpace: (accountId: string, path?: string) =>
+    request<DiskCheckResult>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/disk-check${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+    ),
+
+  checkSystemDiskSpace: (path: string) =>
+    request<DiskCheckResult>(`/api/v1/system/disk-check?path=${encodeURIComponent(path)}`),
 
   getTree: (accountId: string, section: TreeSection, parentId = 'root') =>
     request<TreeResponse>(

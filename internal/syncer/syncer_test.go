@@ -465,3 +465,43 @@ func TestRelocateAccountMoveFreshAndRejections(t *testing.T) {
 		t.Fatalf("expected fresh download of README.md: %v", err)
 	}
 }
+
+func TestRefreshAccountQuotaAndCheckDiskSpace(t *testing.T) {
+	ctx := context.Background()
+	eng, sim, tmp := setupTestEngine(t)
+
+	root := filepath.Join(tmp, "quota_drive")
+	acc := addSimAccount(t, eng, sim, "acc_quota_1", "quota@sim.local", root, "shortcut")
+
+	// Before RefreshAccountQuota, QuotaUsedBytes is 0
+	if acc.QuotaUsedBytes != 0 {
+		t.Fatalf("expected initial QuotaUsedBytes=0, got %d", acc.QuotaUsedBytes)
+	}
+
+	updated, err := eng.RefreshAccountQuota(ctx, acc.ID)
+	if err != nil {
+		t.Fatalf("RefreshAccountQuota failed: %v", err)
+	}
+	if updated.QuotaUsedBytes <= 0 || updated.QuotaTotalBytes <= 0 {
+		t.Fatalf("expected positive quota values after RefreshAccountQuota, got used=%d total=%d", updated.QuotaUsedBytes, updated.QuotaTotalBytes)
+	}
+
+	// CheckDiskSpace on non-existent nested path walks up to existing parent
+	nonExistent := filepath.Join(tmp, "future", "nested", "TuxDrive")
+	okRes, err := CheckDiskSpace(nonExistent, 1024)
+	if err != nil {
+		t.Fatalf("CheckDiskSpace failed: %v", err)
+	}
+	if okRes.CheckedPath != tmp || okRes.FreeBytes <= 0 || !okRes.Sufficient || okRes.Status != "ok" {
+		t.Fatalf("expected ok CheckDiskSpace walking up to %s, got %+v", tmp, okRes)
+	}
+
+	// CheckDiskSpace with driveRequiredBytes > freeBytes returns insufficient
+	insRes, err := CheckDiskSpace(nonExistent, okRes.FreeBytes+1024*1024*1024)
+	if err != nil {
+		t.Fatalf("CheckDiskSpace insufficient case failed: %v", err)
+	}
+	if insRes.Sufficient || insRes.Status != "insufficient" {
+		t.Fatalf("expected insufficient status, got %+v", insRes)
+	}
+}

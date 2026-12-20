@@ -291,6 +291,17 @@ func (s *Store) UpdateAccountSyncMeta(id, startPageToken string, quotaUsed, quot
 	return err
 }
 
+func (s *Store) UpdateAccountQuota(id string, quotaUsed, quotaTotal int64) error {
+	_, err := s.db.Exec(`
+		UPDATE accounts SET
+			quota_used_bytes = ?, quota_total_bytes = ?,
+			updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+		WHERE id = ?`,
+		quotaUsed, quotaTotal, id,
+	)
+	return err
+}
+
 func (s *Store) DeleteAccount(id string) error {
 	_, err := s.db.Exec(`DELETE FROM accounts WHERE id = ?`, id)
 	return err

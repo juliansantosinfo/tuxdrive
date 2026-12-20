@@ -45,6 +45,38 @@ export function quotaPercentage(used: number, total: number): number {
   return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
 }
 
+export function formatQuotaDisplay(
+  used: number,
+  total: number,
+): { left: string; right: string | null; summary: string; pct: number } {
+  if (total > 0) {
+    const left = formatBytes(used);
+    const right = formatBytes(total);
+    const pct = quotaPercentage(used, total);
+    return {
+      left,
+      right,
+      summary: `${left} de ${right} (${pct}%)`,
+      pct,
+    };
+  }
+  if (used > 0) {
+    const left = formatBytes(used);
+    return {
+      left,
+      right: 'Ilimitado',
+      summary: `${left} / Ilimitado`,
+      pct: 0,
+    };
+  }
+  return {
+    left: 'Cota pendente',
+    right: null,
+    summary: 'Aguardando leitura',
+    pct: 0,
+  };
+}
+
 export function humanizeSyncError(msg: string): string {
   if (!msg) return '';
   const lower = msg.toLowerCase();

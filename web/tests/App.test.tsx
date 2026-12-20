@@ -7,6 +7,7 @@ import type {
   ActivityItem,
   Conflict,
   DaemonStatus,
+  DiskCheckResult,
   GlobalSettings,
   TreeItem,
 } from '../src/types/api';
@@ -128,6 +129,8 @@ interface MockBackendState {
   activities: ActivityItem[];
   panelAuthRequired?: boolean;
   panelAuthenticated?: boolean;
+  diskCheckResolver?: (path: string) => DiskCheckResult;
+  refreshedQuota?: { quotaUsedBytes: number; quotaTotalBytes: number };
   calls: { method: string; url: string; body?: unknown }[];
 }
 
@@ -155,6 +158,8 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
     activities: initial.activities ?? [],
     panelAuthRequired: initial.panelAuthRequired ?? false,
     panelAuthenticated: initial.panelAuthenticated ?? true,
+    diskCheckResolver: initial.diskCheckResolver,
+    refreshedQuota: initial.refreshedQuota,
     calls: [],
   };
 
@@ -346,6 +351,53 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
 
       if (url.startsWith('/api/v1/activity?') && method === 'GET') {
         return json({ items: state.activities });
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+\/refresh-quota$/) && method === 'POST') {
+        const acc = state.accounts[0];
+        if (acc && state.refreshedQuota) {
+          acc.quotaUsedBytes = state.refreshedQuota.quotaUsedBytes;
+          acc.quotaTotalBytes = state.refreshedQuota.quotaTotalBytes;
+        }
+        return json(acc);
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+\/disk-check/) && method === 'GET') {
+        const u = new URL(url, 'http://127.0.0.1');
+        const requestedPath = u.searchParams.get('path') || state.accounts[0]?.localRootPath || '/home/julian/TuxDrive';
+        if (state.diskCheckResolver) {
+          return json(state.diskCheckResolver(requestedPath));
+        }
+        return json({
+          resolvedPath: requestedPath,
+          checkedPath: requestedPath,
+          freeBytes: 120 * 1024 ** 3,
+          totalBytes: 500 * 1024 ** 3,
+          usedBytes: 380 * 1024 ** 3,
+          driveRequiredBytes: 10 * 1024 ** 3,
+          sufficient: true,
+          status: 'ok',
+          message: 'Espaço disponível suficiente.',
+        });
+      }
+
+      if (url.startsWith('/api/v1/system/disk-check') && method === 'GET') {
+        const u = new URL(url, 'http://127.0.0.1');
+        const requestedPath = u.searchParams.get('path') || '/home/julian/TuxDrive';
+        if (state.diskCheckResolver) {
+          return json(state.diskCheckResolver(requestedPath));
+        }
+        return json({
+          resolvedPath: requestedPath,
+          checkedPath: requestedPath,
+          freeBytes: 120 * 1024 ** 3,
+          totalBytes: 500 * 1024 ** 3,
+          usedBytes: 380 * 1024 ** 3,
+          driveRequiredBytes: 0,
+          sufficient: true,
+          status: 'ok',
+          message: 'Espaço disponível suficiente.',
+        });
       }
 
       if (url.match(/^\/api\/v1\/accounts\/[^/]+$/) && method === 'GET') {
@@ -806,7 +858,8 @@ describe('TuxDrive Web UI', () => {
       });
     });
 
-    expect(await screen.findByText('/mnt/storage/GoogleDrive')).toBeInTheDocument();
+    const pathElements = await screen.findAllByText('/mnt/storage/GoogleDrive');
+    expect(pathElements.length).toBeGreaterThanOrEqual(1);
   });
 
   it('OnboardingModal com builtinOauthAvailable conecta Google em 1 clique com dica beta e BYO recolhido', async () => {
@@ -877,5 +930,96 @@ describe('TuxDrive Web UI', () => {
         clearOauthClientSecret: true,
       });
     });
+  });
+
+  it('exibe cota real (300 GB / 5 TB) e atualiza cota via botão Atualizar cota em AccountSettingsTab', async () => {
+    const user = userEvent.setup();
+    const gb = 1024 ** 3;
+    const tb = 1024 ** 4;
+    const state = setupMockFetch({
+      accounts: [
+        makeAccount({
+          quotaUsedBytes: 0,
+          quotaTotalBytes: 0,
+        }),
+      ],
+      refreshedQuota: {
+        quotaUsedBytes: 300 * gb,
+        quotaTotalBytes: 5 * tb,
+      },
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('Cota pendente')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Configurações' }));
+    expect(await screen.findByText('Aguardando leitura')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Atualizar cota' }));
+
+    await waitFor(() => {
+      expect(
+        state.calls.some((c) => c.url === '/api/v1/accounts/acc_01/refresh-quota' && c.method === 'POST'),
+      ).toBe(true);
+    });
+
+    expect(await screen.findByText('300 GB de 5.0 TB (6%)')).toBeInTheDocument();
+    expect(screen.getByText('300 GB')).toBeInTheDocument();
+    expect(screen.getByText('5.0 TB')).toBeInTheDocument();
+  });
+
+  it('exibe alerta vermelho de espaço insuficiente no modal Alterar Pasta Local', async () => {
+    const user = userEvent.setup();
+    const gb = 1024 ** 3;
+    setupMockFetch({
+      accounts: [makeAccount()],
+      diskCheckResolver: (path) => {
+        if (path.includes('/disco-cheio')) {
+          return {
+            resolvedPath: path,
+            checkedPath: path,
+            freeBytes: 5 * gb,
+            totalBytes: 50 * gb,
+            usedBytes: 45 * gb,
+            driveRequiredBytes: 100 * gb,
+            sufficient: false,
+            status: 'insufficient',
+            message: 'Espaço insuficiente.',
+          };
+        }
+        return {
+          resolvedPath: path,
+          checkedPath: path,
+          freeBytes: 120 * gb,
+          totalBytes: 500 * gb,
+          usedBytes: 380 * gb,
+          driveRequiredBytes: 100 * gb,
+          sufficient: true,
+          status: 'ok',
+          message: 'Espaço suficiente.',
+        };
+      },
+    });
+
+    render(<App />);
+
+    await screen.findByText('julian@simulador.local');
+    await user.click(screen.getByRole('tab', { name: 'Configurações' }));
+
+    await user.click(screen.getByRole('button', { name: 'Alterar Pasta Local...' }));
+
+    const dialog = screen.getByRole('dialog');
+    const pathInput = within(dialog).getByLabelText('Novo diretório no computador ou servidor');
+    await user.clear(pathInput);
+    await user.type(pathInput, '/mnt/disco-cheio/Drive');
+
+    expect(
+      await within(dialog).findByText(
+        /Espaço livre insuficiente \(5\.0 GB livres para ~100 GB no Google Drive\)/i,
+        {},
+        { timeout: 2000 },
+      ),
+    ).toBeInTheDocument();
   });
 });

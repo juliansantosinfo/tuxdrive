@@ -73,11 +73,12 @@ func SanitizeName(name string) string {
 
 // AboutInfo holds user profile and quota information from /about.
 type AboutInfo struct {
-	Email           string
-	DisplayName     string
-	AvatarURL       string
-	QuotaUsedBytes  int64
-	QuotaTotalBytes int64
+	Email                 string
+	DisplayName           string
+	AvatarURL             string
+	QuotaUsedBytes        int64
+	QuotaUsedInDriveBytes int64
+	QuotaTotalBytes       int64
 }
 
 // DriveFile represents a Google Drive v3 file or folder resource.

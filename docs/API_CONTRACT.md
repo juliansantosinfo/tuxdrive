@@ -277,6 +277,32 @@ Usado quando o **Mass-Delete Circuit Breaker** pausou a conta (`status: "mass_de
 - `action`: `"approve_remote_trash"` (envia os itens deletados localmente para a Lixeira do Drive e retoma sync) | `"restore_from_remote"` (baixa novamente da nuvem os arquivos apagados localmente e retoma sync).  
 **Response `200 OK`:** objeto `account` atualizado.
 
+### `POST /api/v1/accounts/{accountId}/refresh-quota`
+Consulta imediatamente `GET /about?fields=user(...),storageQuota(usage,limit,usageInDrive)` na API do Google Drive (ou Simulador), persiste `quota_used_bytes` e `quota_total_bytes` no SQLite e publica evento SSE `account_updated`.
+**Response `200 OK`:** objeto `account` atualizado.
+
+### `GET /api/v1/accounts/{accountId}/disk-check?path=/novo/caminho`
+Verifica o espaço disponível em disco no diretório informado (subindo ao diretório pai existente mais próximo caso a pasta ainda não exista) e compara com o consumo estimado da conta no Google Drive.
+**Response `200 OK`:**
+```json
+{
+  "resolvedPath": "/mnt/dados/GoogleDrive",
+  "checkedPath": "/mnt/dados",
+  "freeBytes": 850000000000,
+  "totalBytes": 1000000000000,
+  "usedBytes": 150000000000,
+  "driveRequiredBytes": 322122547200,
+  "sufficient": true,
+  "status": "ok",
+  "message": "Espaço disponível suficiente no disco selecionado."
+}
+```
+- `status`: `"ok" | "tight" | "insufficient"`
+- Se `path` for omitido, avalia `account.localRootPath`.
+
+### `GET /api/v1/system/disk-check?path=/caminho/desejado`
+Mesmo formato de resposta de `GET /api/v1/accounts/{accountId}/disk-check`, usado no onboarding antes da conta existir (`driveRequiredBytes: 0`).
+
 ### `POST /api/v1/accounts/{accountId}/relocate`
 Altera com segurança o diretório local raiz onde os arquivos da conta são salvos.
 **Request Body:**

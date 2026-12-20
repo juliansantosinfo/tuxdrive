@@ -97,6 +97,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/activity", s.handleActivity)
 	mux.HandleFunc("/api/v1/files/lookup", s.handleFilesLookup)
 	mux.HandleFunc("/api/v1/events", s.handleSSE)
+	mux.HandleFunc("/api/v1/system/disk-check", s.handleSystemDiskCheck)
 	mux.HandleFunc("/api/v1/simulator/inject-remote-change", s.handleSimulatorInject)
 	mux.Handle("/", s.staticHandler())
 
@@ -671,6 +672,9 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		created, _ := s.Engine.Store.GetAccount(acc.ID)
+		if refreshed, qErr := s.Engine.RefreshAccountQuota(r.Context(), created.ID); qErr == nil {
+			created = refreshed
+		}
 		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{
 			AccountID: created.ID,
 			Action:    "account_connected",
@@ -876,6 +880,9 @@ func (s *Server) completeGoogleOAuthSession(ctx context.Context, sess *AuthSessi
 			created, _ = s.Engine.Store.GetAccount(acc.ID)
 		}
 
+		if refreshed, qErr := s.Engine.RefreshAccountQuota(ctx, created.ID); qErr == nil {
+			created = refreshed
+		}
 		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{
 			AccountID: created.ID,
 			Action:    "account_connected",
@@ -1207,6 +1214,47 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 			"mode":         effectiveMode,
 		})
 
+	case "refresh-quota":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
+			return
+		}
+		updated, err := s.Engine.RefreshAccountQuota(r.Context(), accountID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				handleDBErr(w, err)
+				return
+			}
+			if drive.IsAuthOrScopeError(err) {
+				writeError(w, http.StatusForbidden, "NEEDS_REAUTH", err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, "QUOTA_REFRESH_ERROR", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+
+	case "disk-check":
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET.")
+			return
+		}
+		acc, err := s.Engine.Store.GetAccount(accountID)
+		if err != nil {
+			handleDBErr(w, err)
+			return
+		}
+		targetPath := strings.TrimSpace(r.URL.Query().Get("path"))
+		if targetPath == "" {
+			targetPath = acc.LocalRootPath
+		}
+		res, err := syncer.CheckDiskSpace(targetPath, acc.QuotaUsedBytes)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
 	case "approve-deletions":
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
@@ -1494,6 +1542,23 @@ func (s *Server) handleSimulatorInject(w http.ResponseWriter, r *http.Request) {
 		"driveFileId":    fileID,
 		"newChangeToken": tok,
 	})
+}
+
+func (s *Server) handleSystemDiskCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET.")
+		return
+	}
+	targetPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if targetPath == "" {
+		targetPath = s.Paths.DefaultSyncRoot
+	}
+	res, err := syncer.CheckDiskSpace(targetPath, 0)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func handleDBErr(w http.ResponseWriter, err error) {

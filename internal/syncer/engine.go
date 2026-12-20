@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -943,4 +944,149 @@ func fileDigest(absPath string) (md5Hex string, size int64, mtimeNs int64, err e
 		return "", 0, 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), info.Size(), info.ModTime().UnixNano(), nil
+}
+
+// DiskCheckResult describes available disk space at a target directory compared to Drive usage.
+type DiskCheckResult struct {
+	ResolvedPath       string `json:"resolvedPath"`
+	CheckedPath        string `json:"checkedPath"`
+	FreeBytes          int64  `json:"freeBytes"`
+	TotalBytes         int64  `json:"totalBytes"`
+	UsedBytes          int64  `json:"usedBytes"`
+	DriveRequiredBytes int64  `json:"driveRequiredBytes"`
+	Sufficient         bool   `json:"sufficient"`
+	Status             string `json:"status"`
+	Message            string `json:"message"`
+}
+
+// RefreshAccountQuota fetches the latest storage quota from Google Drive (or Simulator) and persists it.
+func (e *Engine) RefreshAccountQuota(ctx context.Context, accountID string) (store.Account, error) {
+	acc, err := e.Store.GetAccount(accountID)
+	if err != nil {
+		return store.Account{}, err
+	}
+	client, err := e.ClientForAccount(acc)
+	if err != nil {
+		return store.Account{}, err
+	}
+	about, err := client.About(ctx)
+	if err != nil {
+		return store.Account{}, err
+	}
+	if err := e.Store.UpdateAccountQuota(acc.ID, about.QuotaUsedBytes, about.QuotaTotalBytes); err != nil {
+		return store.Account{}, err
+	}
+	updated, err := e.Store.GetAccount(acc.ID)
+	if err != nil {
+		return store.Account{}, err
+	}
+	e.Events.Publish(Event{
+		Type:        "account_updated",
+		AccountID:   updated.ID,
+		DaemonState: e.DaemonState(),
+	})
+	return updated, nil
+}
+
+// CheckDiskSpace checks available filesystem space for rawPath (walking up to the nearest existing parent).
+func CheckDiskSpace(rawPath string, driveRequiredBytes int64) (DiskCheckResult, error) {
+	resolved := config.ExpandPath(rawPath)
+	if resolved == "" {
+		return DiskCheckResult{}, fmt.Errorf("caminho vazio")
+	}
+	if driveRequiredBytes < 0 {
+		driveRequiredBytes = 0
+	}
+
+	checked := resolved
+	for {
+		info, err := os.Stat(checked)
+		if err == nil && info.IsDir() {
+			break
+		}
+		if err == nil && !info.IsDir() {
+			checked = filepath.Dir(checked)
+			break
+		}
+		parent := filepath.Dir(checked)
+		if parent == checked {
+			break
+		}
+		checked = parent
+	}
+
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(checked, &st); err != nil {
+		return DiskCheckResult{}, err
+	}
+	bsize := int64(st.Bsize)
+	if bsize <= 0 {
+		bsize = 4096
+	}
+	freeBytes := int64(st.Bavail) * bsize
+	totalBytes := int64(st.Blocks) * bsize
+	if freeBytes < 0 {
+		freeBytes = 0
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+	usedBytes := totalBytes - freeBytes
+	if usedBytes < 0 {
+		usedBytes = 0
+	}
+
+	sufficient := true
+	status := "ok"
+	message := "Espaço disponível suficiente no disco selecionado."
+
+	if driveRequiredBytes > 0 {
+		if freeBytes < driveRequiredBytes {
+			sufficient = false
+			status = "insufficient"
+			message = fmt.Sprintf("Espaço livre insuficiente no disco (%s livres para cerca de %s no Google Drive).",
+				formatBytesHuman(freeBytes), formatBytesHuman(driveRequiredBytes))
+		} else if freeBytes-driveRequiredBytes < 5*1024*1024*1024 && freeBytes < driveRequiredBytes*11/10 {
+			sufficient = true
+			status = "tight"
+			message = "Espaço suficiente, mas a margem livre ficará apertada após o download."
+		}
+	} else {
+		if freeBytes < 1024*1024*1024 {
+			sufficient = true
+			status = "tight"
+			message = "Menos de 1 GB livre neste diretório."
+		} else {
+			message = "Espaço local verificado."
+		}
+	}
+
+	return DiskCheckResult{
+		ResolvedPath:       resolved,
+		CheckedPath:        checked,
+		FreeBytes:          freeBytes,
+		TotalBytes:         totalBytes,
+		UsedBytes:          usedBytes,
+		DriveRequiredBytes: driveRequiredBytes,
+		Sufficient:         sufficient,
+		Status:             status,
+		Message:            message,
+	}, nil
+}
+
+func formatBytesHuman(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	suffixes := []string{"KB", "MB", "GB", "TB", "PB"}
+	if exp >= len(suffixes) {
+		exp = len(suffixes) - 1
+	}
+	return fmt.Sprintf("%.1f %s", float64(b)/float64(div), suffixes[exp])
 }

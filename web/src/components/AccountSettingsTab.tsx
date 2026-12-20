@@ -1,7 +1,18 @@
 import { useEffect, useState } from 'react';
-import { FolderOpen, Loader2, Save, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api/client';
-import type { Account, GoogleDocsMode } from '../types/api';
+import type { Account, DiskCheckResult, GoogleDocsMode } from '../types/api';
+import { formatBytes, formatQuotaDisplay } from '../utils/format';
 import { IgnorePresetsEditor } from './IgnorePresetsEditor';
 import { Modal } from './Modal';
 
@@ -25,12 +36,19 @@ export function AccountSettingsTab({
   const [savedMsg, setSavedMsg] = useState('');
   const [error, setError] = useState('');
 
+  // Storage & quota state
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
+  const [quotaError, setQuotaError] = useState('');
+  const [localDiskCheck, setLocalDiskCheck] = useState<DiskCheckResult | null>(null);
+
   // Relocate modal
   const [relocateOpen, setRelocateOpen] = useState(false);
   const [newLocalRootPath, setNewLocalRootPath] = useState('');
   const [relocateMode, setRelocateMode] = useState<'move' | 'fresh'>('move');
   const [relocating, setRelocating] = useState(false);
   const [relocateError, setRelocateError] = useState('');
+  const [relocateDiskCheck, setRelocateDiskCheck] = useState<DiskCheckResult | null>(null);
+  const [checkingRelocateDisk, setCheckingRelocateDisk] = useState(false);
 
   // Disconnect modal
   const [disconnectOpen, setDisconnectOpen] = useState(false);
@@ -60,6 +78,74 @@ export function AccountSettingsTab({
       cancelled = true;
     };
   }, [account]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLocalDiskCheck(null);
+    api
+      .checkAccountDiskSpace(account.id)
+      .then((res) => {
+        if (!cancelled && res && typeof res.freeBytes === 'number') {
+          setLocalDiskCheck(res);
+        }
+      })
+      .catch(() => {
+        // Fallback silencioso caso o endpoint ainda não esteja disponível em mocks
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [account.id, account.localRootPath]);
+
+  useEffect(() => {
+    if (!relocateOpen) {
+      setRelocateDiskCheck(null);
+      setCheckingRelocateDisk(false);
+      return;
+    }
+    const trimmed = newLocalRootPath.trim();
+    if (!trimmed) {
+      setRelocateDiskCheck(null);
+      setCheckingRelocateDisk(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingRelocateDisk(true);
+    const timer = window.setTimeout(() => {
+      api
+        .checkAccountDiskSpace(account.id, trimmed)
+        .then((res) => {
+          if (!cancelled && res && typeof res.freeBytes === 'number') {
+            setRelocateDiskCheck(res);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setRelocateDiskCheck(null);
+        })
+        .finally(() => {
+          if (!cancelled) setCheckingRelocateDisk(false);
+        });
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [relocateOpen, newLocalRootPath, account.id]);
+
+  const handleRefreshQuota = async () => {
+    setRefreshingQuota(true);
+    setQuotaError('');
+    try {
+      const updated = await api.refreshAccountQuota(account.id);
+      onAccountUpdated(updated);
+    } catch (err) {
+      setQuotaError(err instanceof Error ? err.message : 'Não foi possível atualizar a cota.');
+    } finally {
+      setRefreshingQuota(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -119,8 +205,81 @@ export function AccountSettingsTab({
     }
   };
 
+  const quota = formatQuotaDisplay(account.quotaUsedBytes, account.quotaTotalBytes);
+
   return (
     <div className="space-y-6">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Armazenamento (Google Drive &amp; Disco Local)
+          </h3>
+          <button
+            type="button"
+            disabled={refreshingQuota}
+            onClick={() => void handleRefreshQuota()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${refreshingQuota ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            {refreshingQuota ? 'Atualizando...' : 'Atualizar cota'}
+          </button>
+        </div>
+
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-slate-800/50">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <Cloud className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+              Nuvem Google Drive
+            </div>
+            <p className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {quota.summary}
+            </p>
+            <div
+              role="progressbar"
+              aria-label="Cota do Google Drive"
+              aria-valuenow={quota.pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"
+            >
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all dark:bg-blue-500"
+                style={{ width: `${quota.pct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-slate-800/50">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <HardDrive className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              Disco Local atual
+            </div>
+            <p className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {localDiskCheck
+                ? `${formatBytes(localDiskCheck.freeBytes)} livres de ${formatBytes(localDiskCheck.totalBytes)}`
+                : 'Verificando espaço disponível...'}
+            </p>
+            {localDiskCheck && (
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {localDiskCheck.resolvedPath}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {quotaError && (
+          <div
+            role="alert"
+            className="mt-3 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
+          >
+            {quotaError}
+          </div>
+        )}
+      </div>
+
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
           Preferências de Sincronização
@@ -275,6 +434,60 @@ export function AccountSettingsTab({
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Aceita <code>~/</code> ou caminho absoluto (ex.: <code>/mnt/storage/GoogleDrive</code>).
             </p>
+
+            {checkingRelocateDisk && (
+              <div className="mt-2 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Verificando espaço em disco...
+              </div>
+            )}
+
+            {!checkingRelocateDisk && relocateDiskCheck && (
+              <div
+                role="status"
+                className={`mt-2 rounded-xl border px-3 py-2 text-xs ${
+                  relocateDiskCheck.status === 'ok'
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200'
+                    : relocateDiskCheck.status === 'tight'
+                      ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200'
+                      : 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200'
+                }`}
+              >
+                <div className="flex items-start gap-2 font-medium">
+                  {relocateDiskCheck.status === 'ok' ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <div>
+                    {relocateDiskCheck.status === 'ok' && (
+                      <span>
+                        Espaço disponível suficiente: {formatBytes(relocateDiskCheck.freeBytes)} livres de{' '}
+                        {formatBytes(relocateDiskCheck.totalBytes)}
+                      </span>
+                    )}
+                    {relocateDiskCheck.status === 'tight' && (
+                      <span>
+                        Atenção: espaço suficiente, mas com pouca folga ({formatBytes(relocateDiskCheck.freeBytes)}{' '}
+                        livres para ~{formatBytes(relocateDiskCheck.driveRequiredBytes)} no Drive)
+                      </span>
+                    )}
+                    {relocateDiskCheck.status === 'insufficient' && (
+                      <>
+                        <span>
+                          Espaço livre insuficiente ({formatBytes(relocateDiskCheck.freeBytes)} livres para ~
+                          {formatBytes(relocateDiskCheck.driveRequiredBytes)} no Google Drive)
+                        </span>
+                        <p className="mt-1 font-normal opacity-90">
+                          Nota: mover (<code>move</code>) na mesma partição não exige espaço extra, mas criar pasta
+                          limpa (<code>fresh</code>) exigirá espaço para todos os arquivos.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <fieldset className="space-y-2.5">

@@ -219,3 +219,35 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
 
 - `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.2.0_amd64.deb: OK`.
 - `dpkg-deb --info dist/tuxdrive_1.2.0_amd64.deb`: `Package: tuxdrive`, `Version: 1.2.0`, `Architecture: amd64`.
+
+---
+
+## 11. Homologação TuxDrive `v1.3.0` (Cota Real Google Drive + Verificação de Espaço em Disco)
+
+**Data:** 2026-12-20  
+**Veredito `v1.3.0`:** **APROVADO**
+
+### 11.1. Aderência ao Contrato (`docs/API_CONTRACT.md`)
+
+- `POST /api/v1/accounts/{accountId}/refresh-quota`, `GET /api/v1/accounts/{accountId}/disk-check?path=...` e `GET /api/v1/system/disk-check?path=...` alinhados ao contrato (campos camelCase `resolvedPath`, `checkedPath`, `freeBytes`, `totalBytes`, `usedBytes`, `driveRequiredBytes`, `sufficient`, `status`, `message`).
+
+### 11.2. Suítes Automatizadas (Sem Cache)
+
+| Suíte | Comando Executado | Resultado |
+|---|---|---|
+| Go + Race Detector | `CGO_ENABLED=1 go test -race -count=1 -v ./...` | **PASS** (inclui `TestQuotaRefreshAndDiskCheckEndpoints` e `TestRefreshAccountQuotaAndCheckDiskSpace`) |
+| Frontend Vitest | `cd web && npm test` | **PASS** (17/17 testes em `tests/App.test.tsx`, incluindo cota `300 GB / 5 TB`, `Atualizar cota` e alerta de espaço insuficiente) |
+| Frontend Typecheck | `cd web && npx tsc -b --noEmit` | **PASS** (0 erros, sem alterar `web/dist`) |
+
+### 11.3. Execução E2E Real do Binário `dist/tuxdrive` (`v1.3.0` em `/tmp/tuxdrive-qa-130-*`)
+
+- **Versão:** `./dist/tuxdrive version` → `tuxdrive 1.3.0`; `GET /api/v1/status` → `"version": "1.3.0"`.
+- **`GET /api/v1/system/disk-check?path=/tmp/subpasta-que-nao-existe-tuxdrive`:** `200 OK`, `checkedPath: "/tmp"`, `freeBytes > 0`, `totalBytes > 0`, `sufficient: true`, `status: "ok"`.
+- **Cota imediata no `auth/start` (simulador):** `quotaTotalBytes: 16106127360` (`> 0`) já preenchido na resposta inicial.
+- **`POST /api/v1/accounts/{id}/refresh-quota`:** `200 OK` com `quotaTotalBytes: 16106127360`.
+- **`GET /api/v1/accounts/{id}/disk-check?path=/tmp/outra-pasta`:** `200 OK`, `checkedPath: "/tmp"`, `freeBytes > 0`, `totalBytes > 0`, `status: "ok"`.
+
+### 11.4. Empacotamento e Checksums (`v1.3.0`)
+
+- `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.3.0_amd64.deb: OK`.
+- `dpkg-deb --info dist/tuxdrive_1.3.0_amd64.deb`: `Package: tuxdrive`, `Version: 1.3.0`, `Architecture: amd64`.
