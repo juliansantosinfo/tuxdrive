@@ -251,3 +251,35 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
 
 - `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.3.0_amd64.deb: OK`.
 - `dpkg-deb --info dist/tuxdrive_1.3.0_amd64.deb`: `Package: tuxdrive`, `Version: 1.3.0`, `Architecture: amd64`.
+
+---
+
+## 12. Homologação TuxDrive `v1.3.1` (Troca da Porta Padrão Web `8384` → `58384`)
+
+**Data:** 2026-12-20  
+**Veredito `v1.3.1`:** **APROVADO**
+
+### 12.1. Varredura de Referências de Porta
+
+- `grep -rnE '\b8384\b' --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=QA_REPORT.md .`: **0 ocorrências** no código e na documentação ativa.
+- `grep -rnE '\b8385\b' ...`: porta do simulador (`127.0.0.1:8385`) preservada em `internal/config/config.go`, `internal/drive/simulator.go`, `cmd/tuxdrive/main.go`, `docs/API_CONTRACT.md`, `README.md` e `web/tests/App.test.tsx`.
+
+### 12.2. Suítes Automatizadas (Sem Cache)
+
+| Suíte | Comando Executado | Resultado |
+|---|---|---|
+| Go + Race Detector | `CGO_ENABLED=1 go test -race -count=1 ./...` | **PASS** (`internal/api`, `internal/crypto`, `internal/ignore`, `internal/syncer`) |
+| Frontend Vitest | `cd web && npm test` | **PASS** (17/17 testes em `tests/App.test.tsx`) |
+| Frontend Typecheck | `cd web && npx tsc -b --noEmit` | **PASS** (0 erros) |
+
+### 12.3. Smoke Test Real do Binário `dist/tuxdrive` (`v1.3.1`)
+
+- Executado `dist/tuxdrive daemon` sem `--listen` em ambiente XDG isolado (`/tmp/tuxdrive-qa-131-*`):
+  - Log do daemon: `TuxDrive daemon v1.3.1 ouvindo em http://127.0.0.1:58384` e `Simulador Local Drive v3 ativo em http://127.0.0.1:8385/drive/v3`.
+  - `GET http://127.0.0.1:58384/api/v1/status`: `200 OK`, `"version":"1.3.1"`, `"simulatorRunning":true`, `"simulatorUrl":"http://127.0.0.1:8385"`.
+  - `GET http://127.0.0.1:58384/`: `HTTP/1.1 200 OK` (`text/html; charset=utf-8`).
+
+### 12.4. Empacotamento e Checksums (`v1.3.1`)
+
+- `(cd dist && sha256sum -c SHA256SUMS)`: `tuxdrive: OK`, `tuxdrive_1.3.1_amd64.deb: OK`.
+- `dpkg-deb --info dist/tuxdrive_1.3.1_amd64.deb`: `Package: tuxdrive`, `Version: 1.3.1`, `Architecture: amd64`.

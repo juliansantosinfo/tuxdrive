@@ -39,8 +39,8 @@ export function App() {
     authRequired: false,
     authenticated: true,
     remoteAccessEnabled: false,
-    listenAddr: '127.0.0.1:8384',
-    activeListenAddr: '127.0.0.1:8384',
+    listenAddr: '127.0.0.1:58384',
+    activeListenAddr: '127.0.0.1:58384',
     restartRequired: false,
   });
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -98,8 +98,8 @@ export function App() {
         authRequired: false,
         authenticated: true,
         remoteAccessEnabled: false,
-        listenAddr: '127.0.0.1:8384',
-        activeListenAddr: '127.0.0.1:8384',
+        listenAddr: '127.0.0.1:58384',
+        activeListenAddr: '127.0.0.1:58384',
         restartRequired: false,
       };
       try {

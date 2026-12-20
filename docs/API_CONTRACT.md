@@ -1,6 +1,6 @@
 # TuxDrive - Contrato Oficial de API REST + SSE (`v1`)
 
-**Base URL Padrão do Daemon:** `http://127.0.0.1:8384`  
+**Base URL Padrão do Daemon:** `http://127.0.0.1:58384`  
 **Prefixo da API:** `/api/v1`  
 **Frontend Estático:** servido em `/` (`index.html`, assets SPA com fallback para `index.html` em rotas não-`/api/`).
 
@@ -53,7 +53,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
   "builtinOauthAvailable": false,
   "oauthSource": "custom",
   "remoteAccessEnabled": false,
-  "listenAddr": "127.0.0.1:8384",
+  "listenAddr": "127.0.0.1:58384",
   "remoteAllowedHosts": "",
   "hasRemotePassword": false,
   "syncIntervalSeconds": 30,
@@ -74,7 +74,7 @@ Atualiza parcialmente ou integralmente as configurações globais.
   "oauthClientId": "123456-abc.apps.googleusercontent.com",
   "oauthClientSecret": "",
   "remoteAccessEnabled": true,
-  "listenAddr": "0.0.0.0:8384",
+  "listenAddr": "0.0.0.0:58384",
   "remoteAllowedHosts": "",
   "remotePassword": "minha-senha-segura",
   "syncIntervalSeconds": 30,
@@ -97,8 +97,8 @@ Retorna se a conexão atual exige autenticação por senha (acesso remoto/proxy 
   "authRequired": true,
   "authenticated": false,
   "remoteAccessEnabled": true,
-  "listenAddr": "0.0.0.0:8384",
-  "activeListenAddr": "0.0.0.0:8384",
+  "listenAddr": "0.0.0.0:58384",
+  "activeListenAddr": "0.0.0.0:58384",
   "restartRequired": false
 }
 ```

@@ -167,7 +167,7 @@ func (s *Server) localOriginGuard(next http.Handler) http.Handler {
 			return
 		}
 		if !settings.RemoteAccessEnabled || !settings.HasRemotePassword {
-			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Acesso remoto ao painel está desativado. Use túnel SSH (ssh -L 8384:127.0.0.1:8384 usuario@servidor) ou habilite no servidor com: tuxdrive config set-remote --enable --password SUA_SENHA")
+			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Acesso remoto ao painel está desativado. Use túnel SSH (ssh -L 58384:127.0.0.1:58384 usuario@servidor) ou habilite no servidor com: tuxdrive config set-remote --enable --password SUA_SENHA")
 			return
 		}
 
@@ -493,7 +493,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.ListenAddr != nil {
 			newListenAddr = strings.TrimSpace(*req.ListenAddr)
 			if _, _, err := net.SplitHostPort(newListenAddr); err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_LISTEN_ADDR", "listenAddr inválido. Use o formato host:porta (ex.: 0.0.0.0:8384).")
+				writeError(w, http.StatusBadRequest, "INVALID_LISTEN_ADDR", "listenAddr inválido. Use o formato host:porta (ex.: 0.0.0.0:58384).")
 				return
 			}
 		}

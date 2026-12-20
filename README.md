@@ -14,7 +14,7 @@ Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.2.0`, open-sou
   - Cofre `AES-256-GCM` (`0600`) para tokens OAuth2 e senha do painel remoto.
   - OAuth 2.0 PKCE (`S256`) híbrido (credencial oficial embutida nos releases ou BYO Client ID próprio) e listener loopback local.
   - Disjuntor de exclusão em massa (*Mass-Delete Circuit Breaker*) + lixeira local (`.tuxdrive/trash/`) + envio apenas para a Lixeira do Google Drive.
-  - Proteção contra *Path Traversal* e validação `Host`/`Origin` na API local (`127.0.0.1:8384`), além de autenticação por cookie `HttpOnly` e proteção contra força bruta no modo remoto.
+  - Proteção contra *Path Traversal* e validação `Host`/`Origin` na API local (`127.0.0.1:58384`), além de autenticação por cookie `HttpOnly` e proteção contra força bruta no modo remoto.
 - **Simulador Local Google Drive v3:** embutido no binário para demonstração e testes determinísticos sem depender de conta externa.
 - **Integração Linux:** `systemd --user`, `.driveignore`, notificações `notify-send`, bandeja (`tray`), scripts para Nautilus e menu de contexto para KDE Dolphin.
 
@@ -27,7 +27,7 @@ Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.2.0`, open-sou
 make test
 make build
 
-# Iniciar daemon (API/UI em http://127.0.0.1:8384 e Simulador em 127.0.0.1:8385)
+# Iniciar daemon (API/UI em http://127.0.0.1:58384 e Simulador em 127.0.0.1:8385)
 ./dist/tuxdrive daemon
 
 # Conectar conta no Simulador Local via CLI
@@ -56,17 +56,17 @@ make build
 
 ## Acesso Seguro em Servidor Remoto (Headless / VPS)
 
-Por padrão, o TuxDrive escuta apenas em `127.0.0.1:8384`. Para administrar o painel Web em um servidor remoto, escolha uma das duas opções:
+Por padrão, o TuxDrive escuta apenas em `127.0.0.1:58384`. Para administrar o painel Web em um servidor remoto, escolha uma das duas opções:
 
 ### Opção A — Túnel SSH (zero portas expostas, funciona sempre)
 
 Mantenha o daemon escutando apenas localmente e encaminhe a porta via SSH:
 
 ```bash
-ssh -L 8384:127.0.0.1:8384 usuario@ip-do-servidor
+ssh -L 58384:127.0.0.1:58384 usuario@ip-do-servidor
 ```
 
-Depois, abra `http://127.0.0.1:8384` no navegador da sua máquina local.
+Depois, abra `http://127.0.0.1:58384` no navegador da sua máquina local.
 
 ### Opção B — Acesso Direto pela Rede com Senha Obrigatória
 
@@ -74,7 +74,7 @@ Recomendado para uso em **Tailscale / WireGuard**, rede privada ou atrás de **P
 
 ```bash
 # Ativa o modo remoto com senha obrigatória (mínimo 6 caracteres)
-tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password SUA_SENHA
+tuxdrive config set-remote --enable --listen 0.0.0.0:58384 --password SUA_SENHA
 
 # Reinicie o serviço para aplicar o novo endereço de escuta
 systemctl --user restart tuxdrive.service

@@ -1,7 +1,7 @@
 # TuxDrive - Especificação de Experiência do Usuário (UX_SPEC)
 
 **Versão Alvo:** `1.0.0`  
-**Painel Web Local:** `http://127.0.0.1:8384`  
+**Painel Web Local:** `http://127.0.0.1:58384`  
 **Público-alvo:** Usuários Linux de desktop e servidores (iniciantes e avançados), em **Português (PT-BR)** claro e sem jargões.  
 **Referências obrigatórias:** `docs/ARCHITECTURE.md` e `docs/API_CONTRACT.md` (todos os campos e rotas aqui citados seguem exatamente o contrato v1).
 
@@ -202,7 +202,7 @@ Exibido no topo da área principal sempre que a conta selecionada tiver `status 
 
 | Integração | Comportamento Esperado |
 | :--- | :--- |
-| **Ícone na Bandeja (D-Bus SNI)** | Reflete `daemonState` (verde = tudo certo, azul = sincronizando, pausa = pausado, vermelho/alerta = conflito ou disjuntor). Menu: *Abrir Painel Web* (`http://127.0.0.1:8384`), *Pausar/Retomar tudo*, *Conflitos abertos (N)*. |
+| **Ícone na Bandeja (D-Bus SNI)** | Reflete `daemonState` (verde = tudo certo, azul = sincronizando, pausa = pausado, vermelho/alerta = conflito ou disjuntor). Menu: *Abrir Painel Web* (`http://127.0.0.1:58384`), *Pausar/Retomar tudo*, *Conflitos abertos (N)*. |
 | **Notificações (`notify-send`)** | Respeita `desktopNotifications`. Dispara apenas para eventos relevantes: novo conflito (*"Conflito em orcamento.xlsx — escolha qual versão manter"*), disjuntor ativado (*"Sincronização pausada: N arquivos removidos localmente"*) e erro de login (*"Reconecte sua conta no TuxDrive"*). |
 | **Nautilus / KDE Dolphin** | Menu de contexto consulta `GET /api/v1/files/lookup?path=...`: exibe status (`Sincronizado`, `Pendente`, `Não rastreado`) e oferece ações **Abrir no Google Drive** e **Copiar link do Drive** (`webViewLink`). |
 

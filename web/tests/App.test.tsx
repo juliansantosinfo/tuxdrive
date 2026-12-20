@@ -182,8 +182,8 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
           authRequired: Boolean(state.panelAuthRequired),
           authenticated: Boolean(state.panelAuthenticated),
           remoteAccessEnabled: Boolean(state.panelAuthRequired),
-          listenAddr: state.panelAuthRequired ? '0.0.0.0:8384' : '127.0.0.1:8384',
-          activeListenAddr: state.panelAuthRequired ? '0.0.0.0:8384' : '127.0.0.1:8384',
+          listenAddr: state.panelAuthRequired ? '0.0.0.0:58384' : '127.0.0.1:58384',
+          activeListenAddr: state.panelAuthRequired ? '0.0.0.0:58384' : '127.0.0.1:58384',
           restartRequired: false,
         });
       }

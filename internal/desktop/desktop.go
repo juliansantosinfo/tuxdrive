@@ -46,7 +46,7 @@ func OpenURL(target string) error {
 func RunTray(ctx context.Context, apiBase string) error {
 	apiBase = strings.TrimRight(apiBase, "/")
 	if apiBase == "" {
-		apiBase = "http://127.0.0.1:8384"
+		apiBase = "http://127.0.0.1:58384"
 	}
 
 	// Best-effort StatusNotifierItem registration check via gdbus (non-fatal)

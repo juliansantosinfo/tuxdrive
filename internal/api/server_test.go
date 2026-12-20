@@ -52,7 +52,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 
 	// 1. Origin guard blocks external origins
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	req.Header.Set("Origin", "https://evil.example.com")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -62,7 +62,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 
 	// 2. GET /api/v1/status
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -72,7 +72,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 	// 3. PUT /api/v1/settings encrypts secret and never returns it in GET
 	body := `{"oauthClientId":"cid-123","oauthClientSecret":"super-secret","syncIntervalSeconds":45}`
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -91,7 +91,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 		"simulatorDisplayName": "API User",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(authPayload))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -101,7 +101,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 	// 5. POST /api/v1/simulator/inject-remote-change
 	injPayload := `{"accountEmail":"api@simulador.local","section":"my_drive","remoteRelPath":"Demo/teste.txt","operation":"upsert","mimeType":"text/plain","content":"ola"}`
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/simulator/inject-remote-change", strings.NewReader(injPayload))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -110,7 +110,7 @@ func TestRESTEndpointsAndOriginGuard(t *testing.T) {
 
 	// 6. Embedded fallback HTML at /
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TuxDrive") {
@@ -169,7 +169,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 
 	// 1. Only clientId set -> oauthConfigured must be false, auth/start google -> MISSING_CLIENT_SECRET
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"oauthClientId":"cid-only"}`))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -177,7 +177,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if !strings.Contains(rec.Body.String(), `"oauthConfigured":false`) {
@@ -185,7 +185,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", strings.NewReader(`{"provider":"google"}`))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MISSING_CLIENT_SECRET") {
@@ -200,7 +200,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 		"localRootPath":     filepath.Join(tmp, "google-root"),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(inlineBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -215,7 +215,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 
 	// Verify PUT /settings with empty oauthClientSecret does NOT wipe saved secret
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"oauthClientSecret":"","syncIntervalSeconds":60}`))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if !strings.Contains(rec.Body.String(), `"hasOauthClientSecret":true`) {
@@ -239,7 +239,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 	failExchange = false
 	returnedScope = "openid email profile"
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(inlineBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
@@ -262,7 +262,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 	returnedScope = "https://www.googleapis.com/auth/drive openid email profile"
 	for attempt := 1; attempt <= 2; attempt++ {
 		req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(inlineBody))
-		req.Host = "127.0.0.1:8384"
+		req.Host = "127.0.0.1:58384"
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -299,7 +299,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// 1. Remote access blocked by default (403 FORBIDDEN_HOST)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -309,7 +309,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// Also blocked when X-Forwarded-For is present even with localhost Host
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	req.Header.Set("X-Forwarded-For", "203.0.113.5")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -318,8 +318,8 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 	}
 
 	// 2. Enabling remoteAccessEnabled without password must fail with 400 REMOTE_PASSWORD_REQUIRED
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:8384"}`))
-	req.Host = "127.0.0.1:8384"
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:58384"}`))
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "REMOTE_PASSWORD_REQUIRED") {
@@ -327,8 +327,8 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 	}
 
 	// 3. Enable remote access with password
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:8384","remotePassword":"MinhaSenhaForte123"}`))
-	req.Host = "127.0.0.1:8384"
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:58384","remotePassword":"MinhaSenhaForte123"}`))
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"hasRemotePassword":true`) {
@@ -337,7 +337,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// 4. Direct loopback still works without password
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -346,7 +346,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// 5. Remote access requires auth -> panel-status shows authRequired:true, /status returns 401 PANEL_AUTH_REQUIRED
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/panel-status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -355,7 +355,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -365,7 +365,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// 6. Login via panel-login sets tuxdrive_session cookie
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/panel-login", strings.NewReader(`{"password":"MinhaSenhaForte123"}`))
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -380,7 +380,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// Access with cookie succeeds
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	req.AddCookie(sessionCookie)
 	rec = httptest.NewRecorder()
@@ -391,7 +391,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// Access with Authorization: Bearer succeeds
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	req.Header.Set("Authorization", "Bearer MinhaSenhaForte123")
 	rec = httptest.NewRecorder()
@@ -402,7 +402,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 
 	// Logout invalidates cookie
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/panel-logout", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	req.AddCookie(sessionCookie)
 	rec = httptest.NewRecorder()
@@ -412,7 +412,7 @@ func TestRemotePanelAuthAndSettings(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "192.168.1.50:8384"
+	req.Host = "192.168.1.50:58384"
 	req.RemoteAddr = "192.168.1.100:55123"
 	req.AddCookie(sessionCookie)
 	rec = httptest.NewRecorder()
@@ -464,7 +464,7 @@ func TestManualOAuthSessionComplete(t *testing.T) {
 		"localRootPath":     filepath.Join(tmp, "headless-drive"),
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -484,7 +484,7 @@ func TestManualOAuthSessionComplete(t *testing.T) {
 		"callbackUrl": startResp.CallbackURL + "?code=abc&state=wrongstate",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(badStatePayload))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_OAUTH_STATE") {
@@ -496,7 +496,7 @@ func TestManualOAuthSessionComplete(t *testing.T) {
 		"callbackUrl": startResp.CallbackURL + "?code=abc&state=" + url.QueryEscape(state) + "&scope=openid+email",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(noScopePayload))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MISSING_DRIVE_SCOPE") {
@@ -508,7 +508,7 @@ func TestManualOAuthSessionComplete(t *testing.T) {
 		"callbackUrl": startResp.CallbackURL + "?code=goodcode&state=" + url.QueryEscape(state) + "&scope=https://www.googleapis.com/auth/drive+openid",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(goodPayload))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "headless@gmail.com") {
@@ -527,7 +527,7 @@ func TestRelocateEndpointContract(t *testing.T) {
 		"localRootPath": oldRoot,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -550,7 +550,7 @@ func TestRelocateEndpointContract(t *testing.T) {
 		"mode":             "move",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+startOut.Account.ID+"/relocate", bytes.NewReader(relocateBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -583,7 +583,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 	config.BuiltinOAuthClientID = ""
 	config.BuiltinOAuthClientSecret = ""
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -604,7 +604,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 	config.BuiltinOAuthClientSecret = "GOCSPX-builtin-super-secret"
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	_ = json.Unmarshal(rec.Body.Bytes(), &statusOut)
@@ -614,7 +614,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 
 	// GET /api/v1/settings must report builtinOauthAvailable/oauthSource and never leak built-in secret
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -635,7 +635,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 		"localRootPath": filepath.Join(tmp, "builtin-drive"),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -657,7 +657,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 		"oauthClientSecret": "GOCSPX-custom-secret",
 	})
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader(putBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -669,7 +669,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -686,7 +686,7 @@ func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
 		"clearOauthClientSecret": true,
 	})
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader(clearBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -704,7 +704,7 @@ func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
 	// 1. GET /api/v1/system/disk-check for a non-existent child path
 	targetPath := filepath.Join(tmp, "new-folder", "MyDrive")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/disk-check?path="+url.QueryEscape(targetPath), nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -725,7 +725,7 @@ func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
 		"localRootPath": filepath.Join(tmp, "quota-drive"),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -741,7 +741,7 @@ func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
 
 	// 3. POST /api/v1/accounts/{id}/refresh-quota returns 200 with updated account
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+startOut.Account.ID+"/refresh-quota", nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -755,7 +755,7 @@ func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
 
 	// 4. GET /api/v1/accounts/{id}/disk-check compares against account.QuotaUsedBytes
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/accounts/"+startOut.Account.ID+"/disk-check?path="+url.QueryEscape(targetPath), nil)
-	req.Host = "127.0.0.1:8384"
+	req.Host = "127.0.0.1:58384"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

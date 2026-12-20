@@ -27,7 +27,7 @@ O **TuxDrive** resolve essa lacuna com uma arquitetura enxuta em **Go** (binári
 ```mermaid
 flowchart TB
     subgraph Desktop["Ambiente Linux (Desktop & Servidor Headless)"]
-        UI["Painel Web Local (SPA embarcada)\nhttp://127.0.0.1:8384"]
+        UI["Painel Web Local (SPA embarcada)\nhttp://127.0.0.1:58384"]
         CLI["CLI: tuxdrive status / sync / accounts / conflicts"]
         TRAY["Tray Companion (D-Bus SNI) & Notificações (notify-send)"]
         FM["Scripts Nautilus & Menu KDE Dolphin"]
@@ -70,7 +70,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **Linguagem Core** | **Go 1.27+** | Rust | Go entrega compilação rápida, goroutines nativas para I/O paralelo HTTP/2, `embed.FS` nativo e binário estático simples; consome ~15-30 MB de RAM a mais que Rust pelo GC, irrelevante frente ao ganho de simplicidade e velocidade de entrega. |
 | **Banco de Estado** | **SQLite (modo WAL) Pure-Go (`modernc.org/sqlite`)** | BoltDB / JSON em disco / CGO SQLite | SQL relacional permite consultas rápidas por `drive_file_id`, `local_rel_path` e árvore de conflitos com transações ACID; `modernc.org/sqlite` evita problemas de cross-compile CGO mantendo 100% compatibilidade Linux `amd64`. |
-| **Interface Gráfica** | **SPA Web Local servida pelo Daemon (`127.0.0.1:8384`) + Tray + CLI** | GTK4 nativo acoplado | Zero quebra em atualizações de `libc`/`libadwaita`, funciona igual em GNOME, KDE, XFCE, Wayland, X11 e via túnel SSH em servidores headless. |
+| **Interface Gráfica** | **SPA Web Local servida pelo Daemon (`127.0.0.1:58384`) + Tray + CLI** | GTK4 nativo acoplado | Zero quebra em atualizações de `libc`/`libadwaita`, funciona igual em GNOME, KDE, XFCE, Wayland, X11 e via túnel SSH em servidores headless. |
 | **Detecção de Conflitos** | **Baseline 3-Vias (`baseline_md5` + `remote_version` / `mtime`)** | Comparação simples de timestamp (`mtime`) | Relógios locais e remotos divergem; comparar ambos os lados contra o último estado sincronizado garante zero perda silenciosa de dados. |
 | **Autenticação** | **BYO Client ID + PKCE Loopback + Cofre AES-256-GCM (`0600`)** | Client ID único hardcoded / token em texto puro | Exige 1 passo inicial de colar Client ID para contas reais (com guia passo a passo na UI), mas elimina bloqueios globais `429` e protege tokens em repouso mesmo em servidores sem GNOME Keyring. |
 
@@ -178,13 +178,13 @@ Para cada item rastreado:
 
 ### 6.3 Segurança Obrigatória
 - **Prevenção de Path Traversal:** sanitizar nomes remotos do Google Drive (`..`, `/`, bytes nulos); verificar sempre que o caminho resolvido permanece estritamente dentro de `account.local_root_path` via `filepath.Rel` / `filepath.Clean`.
-- **Proteção da API Local e Remota:** bind padrão exclusivo em `127.0.0.1:8384`; validar `Host` (`127.0.0.1` / `localhost`) e rejeitar `Origin` externo para impedir CSRF/DNS rebinding via sites abertos no navegador. Quando o **Modo Servidor Remoto** é ativado explicitamente (`remoteAccessEnabled = true`), o acesso não-loopback exige obrigatoriamente senha cifrada no cofre AES-256-GCM (cookie `HttpOnly` `tuxdrive_session` ou `Authorization: Bearer`), validação `Same-Origin` contra CSRF, lista opcional de hosts permitidos (`remoteAllowedHosts`) e proteção contra força bruta (`429`).
+- **Proteção da API Local e Remota:** bind padrão exclusivo em `127.0.0.1:58384`; validar `Host` (`127.0.0.1` / `localhost`) e rejeitar `Origin` externo para impedir CSRF/DNS rebinding via sites abertos no navegador. Quando o **Modo Servidor Remoto** é ativado explicitamente (`remoteAccessEnabled = true`), o acesso não-loopback exige obrigatoriamente senha cifrada no cofre AES-256-GCM (cookie `HttpOnly` `tuxdrive_session` ou `Authorization: Bearer`), validação `Same-Origin` contra CSRF, lista opcional de hosts permitidos (`remoteAllowedHosts`) e proteção contra força bruta (`429`).
 - **Permissões de Arquivos Sensíveis:** diretório de dados/chaves com `0700`, `master.key` e `state.db` com `0600`.
 
 ### 6.4 Operação em Servidor Remoto e Troca Segura de Diretório Local (`v1.1.0`)
 - **Acesso ao Painel em Servidor Remoto:**
-  1. **Túnel SSH (zero portas expostas):** `ssh -L 8384:127.0.0.1:8384 usuario@servidor` mantendo o daemon em `127.0.0.1:8384`.
-  2. **Modo Remoto Nativo com Senha:** `tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password <SENHA>` (ou via *Configurações Globais* no painel Web), ideal para rede local, Tailscale/WireGuard ou Proxy Reverso HTTPS.
+  1. **Túnel SSH (zero portas expostas):** `ssh -L 58384:127.0.0.1:58384 usuario@servidor` mantendo o daemon em `127.0.0.1:58384`.
+  2. **Modo Remoto Nativo com Senha:** `tuxdrive config set-remote --enable --listen 0.0.0.0:58384 --password <SENHA>` (ou via *Configurações Globais* no painel Web), ideal para rede local, Tailscale/WireGuard ou Proxy Reverso HTTPS.
   3. **OAuth2 Google em Servidor Headless:** como credenciais Desktop App do Google redirecionam o navegador do cliente para `http://127.0.0.1:<porta>/oauth/callback`, o endpoint `POST /api/v1/auth/sessions/{sessionId}/complete` (e `tuxdrive accounts add-google --headless`) permite colar a URL de retorno `http://127.0.0.1:...` para concluir a troca PKCE no servidor remoto sem precisar encaminhar portas aleatórias.
 - **Troca Segura de Diretório Local (`POST /api/v1/accounts/{id}/relocate`):**
   - Pausa o watcher `fsnotify` e adquire o mutex exclusivo da conta.

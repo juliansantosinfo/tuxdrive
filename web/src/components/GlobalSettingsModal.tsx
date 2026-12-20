@@ -30,7 +30,7 @@ export function GlobalSettingsModal({
   const [desktopNotifications, setDesktopNotifications] = useState(true);
   const [globalIgnorePatterns, setGlobalIgnorePatterns] = useState('');
   const [remoteAccessEnabled, setRemoteAccessEnabled] = useState(false);
-  const [listenAddr, setListenAddr] = useState('127.0.0.1:8384');
+  const [listenAddr, setListenAddr] = useState('127.0.0.1:58384');
   const [remotePassword, setRemotePassword] = useState('');
   const [remoteAllowedHosts, setRemoteAllowedHosts] = useState('');
   const [saving, setSaving] = useState(false);
@@ -49,7 +49,7 @@ export function GlobalSettingsModal({
     setDesktopNotifications(settings.desktopNotifications);
     setGlobalIgnorePatterns(settings.globalIgnorePatterns);
     setRemoteAccessEnabled(Boolean(settings.remoteAccessEnabled));
-    setListenAddr(settings.listenAddr || '127.0.0.1:8384');
+    setListenAddr(settings.listenAddr || '127.0.0.1:58384');
     setRemotePassword('');
     setRemoteAllowedHosts(settings.remoteAllowedHosts || '');
     setError('');
@@ -97,7 +97,7 @@ export function GlobalSettingsModal({
         desktopNotifications,
         globalIgnorePatterns,
         remoteAccessEnabled,
-        listenAddr: listenAddr.trim() || '127.0.0.1:8384',
+        listenAddr: listenAddr.trim() || '127.0.0.1:58384',
         remoteAllowedHosts: remoteAllowedHosts.trim(),
         ...(remotePassword.trim() ? { remotePassword: remotePassword.trim() } : {}),
       });
@@ -322,8 +322,8 @@ export function GlobalSettingsModal({
               onChange={(e) => {
                 const checked = e.target.checked;
                 setRemoteAccessEnabled(checked);
-                if (checked && listenAddr.trim() === '127.0.0.1:8384') {
-                  setListenAddr('0.0.0.0:8384');
+                if (checked && listenAddr.trim() === '127.0.0.1:58384') {
+                  setListenAddr('0.0.0.0:58384');
                 }
               }}
             />
@@ -339,23 +339,23 @@ export function GlobalSettingsModal({
               type="text"
               value={listenAddr}
               onChange={(e) => setListenAddr(e.target.value)}
-              placeholder="127.0.0.1:8384"
+              placeholder="127.0.0.1:58384"
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
             />
             <div className="mt-1.5 flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => setListenAddr('127.0.0.1:8384')}
+                onClick={() => setListenAddr('127.0.0.1:58384')}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
               >
-                Somente Local (127.0.0.1:8384)
+                Somente Local (127.0.0.1:58384)
               </button>
               <button
                 type="button"
-                onClick={() => setListenAddr('0.0.0.0:8384')}
+                onClick={() => setListenAddr('0.0.0.0:58384')}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
               >
-                Servidor / Rede (0.0.0.0:8384)
+                Servidor / Rede (0.0.0.0:58384)
               </button>
             </div>
           </div>

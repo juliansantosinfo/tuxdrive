@@ -82,7 +82,7 @@ func printUsage() {
 	fmt.Println(`TuxDrive - Sincronizador Google Drive para Linux (v` + config.Version + `)
 
 Uso:
-  tuxdrive daemon [--listen 127.0.0.1:8384] [--sim-listen 127.0.0.1:8385] [--no-simulator] [--web-dir DIR]
+  tuxdrive daemon [--listen 127.0.0.1:58384] [--sim-listen 127.0.0.1:8385] [--no-simulator] [--web-dir DIR]
   tuxdrive status
   tuxdrive accounts <list|add-simulator|add-google|pause|resume|remove|approve-deletions|set-path> [opções]
   tuxdrive sync [accountId]
@@ -388,7 +388,7 @@ func runConfig(apiBase string, args []string) {
 		fs := flag.NewFlagSet("set-remote", flag.ExitOnError)
 		enable := fs.Bool("enable", false, "Ativar acesso remoto ao painel")
 		disable := fs.Bool("disable", false, "Desativar acesso remoto ao painel")
-		listen := fs.String("listen", "", "Endereço de escuta (ex.: 0.0.0.0:8384)")
+		listen := fs.String("listen", "", "Endereço de escuta (ex.: 0.0.0.0:58384)")
 		password := fs.String("password", "", "Senha do painel remoto (mínimo 6 caracteres)")
 		allowedHosts := fs.String("allowed-hosts", "", "Lista de hosts permitidos separados por vírgula")
 		cfgDir := fs.String("config-dir", "", "Override do diretório de configuração")
@@ -441,7 +441,7 @@ func runConfig(apiBase string, args []string) {
 
 		if *enable {
 			if *listen == "" && cur.ListenAddr == config.DefaultListenAddr {
-				must(st.SetSetting("listen_addr", "0.0.0.0:8384"))
+				must(st.SetSetting("listen_addr", "0.0.0.0:58384"))
 			}
 			must(st.SetSetting("remote_access_enabled", "true"))
 		} else if *disable {

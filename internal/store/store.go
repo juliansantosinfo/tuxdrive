@@ -70,7 +70,7 @@ func (s *Store) ensureDefaultSettings() error {
 		"bandwidth_limit_kbps":     "0",
 		"global_ignore_patterns":   DefaultGlobalIgnore,
 		"remote_access_enabled":    "false",
-		"listen_addr":              "127.0.0.1:8384",
+		"listen_addr":              "127.0.0.1:58384",
 		"remote_allowed_hosts":     "",
 		"remote_password_enc":      "",
 	}
@@ -124,7 +124,7 @@ func (s *Store) GetSettings() (AppSettings, string, error) {
 
 	listenAddr := strings.TrimSpace(m["listen_addr"])
 	if listenAddr == "" {
-		listenAddr = "127.0.0.1:8384"
+		listenAddr = "127.0.0.1:58384"
 	}
 
 	settings := AppSettings{
