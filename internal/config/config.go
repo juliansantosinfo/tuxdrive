@@ -7,10 +7,10 @@ import (
 )
 
 const (
-	Version           = "1.3.2"
+	Version           = "1.4.0"
 	DefaultListenAddr = "127.0.0.1:58384"
 	DefaultSimAddr    = "127.0.0.1:8385"
-	DefaultUserAgent  = "TuxDrive/1.3.2 (Linux)"
+	DefaultUserAgent  = "TuxDrive/1.4.0 (Linux)"
 )
 
 // Builtin OAuth2 credentials can be injected at build time via -ldflags.

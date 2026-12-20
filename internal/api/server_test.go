@@ -767,3 +767,85 @@ func TestQuotaRefreshAndDiskCheckEndpoints(t *testing.T) {
 		t.Fatalf("expected driveRequiredBytes=%d and checkedPath=%s, got %+v", refreshed.QuotaUsedBytes, tmp, accDisk)
 	}
 }
+
+func TestScheduleValidationAndPrometheusMetrics(t *testing.T) {
+	h, _ := setupTestServer(t)
+
+	// 1. Invalid schedule rule returns 400 INVALID_SCHEDULE
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"scheduleEnabled":true,"scheduleRules":[{"id":"bad","enabled":true,"days":[9],"startTime":"09:00","endTime":"18:00","action":"pause","bandwidthLimitKbps":0}]}`))
+	req.Host = "127.0.0.1:58384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_SCHEDULE") {
+		t.Fatalf("expected 400 INVALID_SCHEDULE, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Valid schedule persists
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"scheduleEnabled":true,"scheduleRules":[{"id":"night","enabled":true,"days":[1,2],"startTime":"22:00","endTime":"06:00","action":"limit_bandwidth","bandwidthLimitKbps":256}]}`))
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for valid schedule, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. GET /metrics on loopback -> 200 OK with Prometheus metrics
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics loopback failed: %d %s", rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "text/plain; version=0.0.4") {
+		t.Fatalf("unexpected Content-Type: %q", ct)
+	}
+	body := rec.Body.String()
+	for _, metricName := range []string{
+		"tuxdrive_up 1",
+		"tuxdrive_uptime_seconds",
+		"tuxdrive_accounts_total",
+		"tuxdrive_open_conflicts_total",
+		"tuxdrive_pending_delete_approvals_total",
+		"tuxdrive_tracked_files_total",
+		"tuxdrive_sync_cycles_total",
+		"tuxdrive_last_sync_duration_seconds",
+		"tuxdrive_transfer_bytes_total",
+		"tuxdrive_transfer_errors_total",
+		"tuxdrive_bandwidth_limit_kbps",
+		"tuxdrive_schedule_paused",
+	} {
+		if !strings.Contains(body, metricName) {
+			t.Fatalf("missing metric %q in /metrics output", metricName)
+		}
+	}
+
+	// 4. Enable remote mode and verify /metrics requires auth (401 -> 200 with Bearer)
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"remotePassword":"MinhaSenhaForte123"}`))
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Host = "192.168.1.50:58384"
+	req.RemoteAddr = "192.168.1.99:55555"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on remote /metrics without auth, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Host = "192.168.1.50:58384"
+	req.RemoteAddr = "192.168.1.99:55555"
+	req.Header.Set("Authorization", "Bearer MinhaSenhaForte123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on remote /metrics with Bearer, got %d %s", rec.Code, rec.Body.String())
+	}
+}

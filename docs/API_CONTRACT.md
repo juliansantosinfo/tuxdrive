@@ -17,7 +17,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 **Response `200 OK`:**
 ```json
 {
-  "version": "1.3.2",
+  "version": "1.4.0",
   "uptimeSeconds": 342,
   "daemonState": "idle",
   "simulatorRunning": true,
@@ -61,7 +61,19 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
   "massDeleteThreshold": 25,
   "desktopNotifications": true,
   "bandwidthLimitKbps": 0,
-  "globalIgnorePatterns": ".tuxdrive/**\n*.swp\n*~\n.DS_Store\nThumbs.db"
+  "globalIgnorePatterns": ".tuxdrive/**\n*.swp\n*~\n.DS_Store\nThumbs.db",
+  "scheduleEnabled": false,
+  "scheduleRules": [
+    {
+      "id": "work-hours",
+      "enabled": true,
+      "days": [1, 2, 3, 4, 5],
+      "startTime": "09:00",
+      "endTime": "18:00",
+      "action": "limit_bandwidth",
+      "bandwidthLimitKbps": 512
+    }
+  ]
 }
 ```
 *(Nota de segurança: `oauthClientSecret`, `BuiltinOAuthClientSecret` e `remotePassword` nunca são retornados em leitura, apenas os booleanos `hasOauthClientSecret`, `builtinOauthAvailable`, `oauthSource` e `hasRemotePassword`.)*
@@ -82,12 +94,20 @@ Atualiza parcialmente ou integralmente as configurações globais.
   "massDeleteThreshold": 25,
   "desktopNotifications": true,
   "bandwidthLimitKbps": 0,
-  "globalIgnorePatterns": ".tuxdrive/**\nnode_modules/**\n.git/**"
+  "globalIgnorePatterns": ".tuxdrive/**\nnode_modules/**\n.git/**",
+  "scheduleEnabled": false,
+  "scheduleRules": []
 }
 ```
 - Se `remoteAccessEnabled: true` for enviado sem senha previamente salva (`hasRemotePassword == false`) e sem `remotePassword` (mínimo 6 caracteres), retorna `400 REMOTE_PASSWORD_REQUIRED`.
 - Se `listenAddr` for informado, deve ser um par `host:porta` válido (`400 INVALID_LISTEN_ADDR` caso inválido).
+- Se `scheduleRules` contiver regra inválida (dia fora de `0..6`, horário fora de `HH:MM`, `action` diferente de `"pause" | "limit_bandwidth"`, `bandwidthLimitKbps < 0` ou mais de 20 regras), retorna `400 INVALID_SCHEDULE`.
 **Response `200 OK`:** retorna o mesmo objeto de `GET /api/v1/settings`.
+
+### `GET /metrics` (Prometheus Text Exposition)
+Expõe métricas operacionais em formato Prometheus (`text/plain; version=0.0.4; charset=utf-8`), sem dependências externas pesadas e sem PII/segredos/caminhos de arquivo.
+- **Política de acesso:** protegido por `localOriginGuard` (acesso direto permitido em loopback `127.0.0.1`/`localhost`; no modo remoto exige autenticação do painel via cookie `tuxdrive_session` ou `Authorization: Bearer`).
+- **Métricas principais:** `tuxdrive_up`, `tuxdrive_uptime_seconds`, `tuxdrive_accounts_total{status}`, `tuxdrive_account_quota_used_bytes{account_id}`, `tuxdrive_account_quota_total_bytes{account_id}`, `tuxdrive_open_conflicts_total`, `tuxdrive_pending_delete_approvals_total`, `tuxdrive_tracked_files_total`, `tuxdrive_sync_cycles_total{result}`, `tuxdrive_last_sync_duration_seconds`, `tuxdrive_transfer_bytes_total{direction}`, `tuxdrive_transfer_errors_total`, `tuxdrive_bandwidth_limit_kbps`, `tuxdrive_schedule_paused`.
 
 ### `GET /api/v1/auth/panel-status` (Público)
 Retorna se a conexão atual exige autenticação por senha (acesso remoto/proxy reverso) e se a sessão atual já está autenticada.

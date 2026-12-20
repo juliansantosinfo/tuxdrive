@@ -1,21 +1,34 @@
 package store
 
+// ScheduleRule defines a time window rule for pausing sync or limiting bandwidth.
+type ScheduleRule struct {
+	ID                 string `json:"id"`
+	Enabled            bool   `json:"enabled"`
+	Days               []int  `json:"days"`
+	StartTime          string `json:"startTime"`
+	EndTime            string `json:"endTime"`
+	Action             string `json:"action"`
+	BandwidthLimitKbps int    `json:"bandwidthLimitKbps"`
+}
+
 // AppSettings represents global TuxDrive configuration stored in app_settings.
 type AppSettings struct {
-	OAuthClientID          string `json:"oauthClientId"`
-	HasOAuthClientSecret   bool   `json:"hasOauthClientSecret"`
-	BuiltinOAuthAvailable  bool   `json:"builtinOauthAvailable"`
-	OAuthSource            string `json:"oauthSource"`
-	SyncIntervalSeconds    int    `json:"syncIntervalSeconds"`
-	MaxConcurrentTransfers int    `json:"maxConcurrentTransfers"`
-	MassDeleteThreshold    int    `json:"massDeleteThreshold"`
-	DesktopNotifications   bool   `json:"desktopNotifications"`
-	BandwidthLimitKbps     int    `json:"bandwidthLimitKbps"`
-	GlobalIgnorePatterns   string `json:"globalIgnorePatterns"`
-	RemoteAccessEnabled    bool   `json:"remoteAccessEnabled"`
-	ListenAddr             string `json:"listenAddr"`
-	RemoteAllowedHosts     string `json:"remoteAllowedHosts"`
-	HasRemotePassword      bool   `json:"hasRemotePassword"`
+	OAuthClientID          string         `json:"oauthClientId"`
+	HasOAuthClientSecret   bool           `json:"hasOauthClientSecret"`
+	BuiltinOAuthAvailable  bool           `json:"builtinOauthAvailable"`
+	OAuthSource            string         `json:"oauthSource"`
+	SyncIntervalSeconds    int            `json:"syncIntervalSeconds"`
+	MaxConcurrentTransfers int            `json:"maxConcurrentTransfers"`
+	MassDeleteThreshold    int            `json:"massDeleteThreshold"`
+	DesktopNotifications   bool           `json:"desktopNotifications"`
+	BandwidthLimitKbps     int            `json:"bandwidthLimitKbps"`
+	GlobalIgnorePatterns   string         `json:"globalIgnorePatterns"`
+	RemoteAccessEnabled    bool           `json:"remoteAccessEnabled"`
+	ListenAddr             string         `json:"listenAddr"`
+	RemoteAllowedHosts     string         `json:"remoteAllowedHosts"`
+	HasRemotePassword      bool           `json:"hasRemotePassword"`
+	ScheduleEnabled        bool           `json:"scheduleEnabled"`
+	ScheduleRules          []ScheduleRule `json:"scheduleRules"`
 }
 
 // Account represents a connected Google Drive or Simulator account.

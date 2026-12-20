@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,7 +41,17 @@ type localFileInfo struct {
 }
 
 // SyncAccount runs a complete 3-way bidirectional sync cycle for accountID.
-func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
+func (e *Engine) SyncAccount(ctx context.Context, accountID string) (retErr error) {
+	syncStart := time.Now()
+	defer func() {
+		e.lastSyncDurationNs.Store(time.Since(syncStart).Nanoseconds())
+		if retErr != nil {
+			e.syncCyclesError.Add(1)
+		} else {
+			e.syncCyclesSuccess.Add(1)
+		}
+	}()
+
 	acc, err := e.Store.GetAccount(accountID)
 	if err != nil {
 		return err
@@ -103,11 +115,19 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
 		return err
 	}
+	e.applyEffectiveBandwidthAndSchedule(settings)
+	workers := clampWorkers(settings.MaxConcurrentTransfers)
 
 	matcher := ignore.LoadAccountMatcher(settings.GlobalIgnorePatterns, acc.LocalRootPath)
 
-	// 1. Build remote snapshot respecting Selective Sync and .driveignore
-	remoteNodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+	// 1. Load baseline items first so we can use incremental Changes API when possible
+	baselineItems, err := e.Store.ListSyncItems(acc.ID)
+	if err != nil {
+		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
+		return err
+	}
+
+	remoteNodes, nextChangeToken, _, err := e.resolveRemoteNodesIncremental(ctx, client, acc, matcher, baselineItems)
 	if err != nil {
 		status := "error"
 		if drive.IsAuthOrScopeError(err) {
@@ -125,12 +145,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		return err
 	}
 
-	// 3. Load baseline items and open conflicts
-	baselineItems, err := e.Store.ListSyncItems(acc.ID)
-	if err != nil {
-		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
-		return err
-	}
+	// 3. Index baseline items and open conflicts
 	baselineByDriveID := make(map[string]store.SyncItem, len(baselineItems))
 	baselineByRelPath := make(map[string]store.SyncItem, len(baselineItems))
 	for _, it := range baselineItems {
@@ -153,7 +168,8 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		}
 	}
 
-	// 4. Reconcile existing baseline items
+	// 4. Reconcile existing baseline items (independent file transfers run via worker pool)
+	var transferTasks []func()
 	for _, it := range baselineItems {
 		if it.SyncState == "pending_delete_approval" {
 			continue
@@ -177,15 +193,23 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 					// Google Docs shortcuts/exports are read-only locally unless user converts; keep remote authoritative or skip upload
 					continue
 				}
-				if err := e.uploadExistingFile(ctx, client, acc, it, lf); err != nil {
-					e.logAndPublish(acc.ID, "sync_error", "error", it.LocalRelPath, "Erro no upload: "+err.Error(), 0)
-				}
+				itemCopy := it
+				lfCopy := lf
+				transferTasks = append(transferTasks, func() {
+					if err := e.uploadExistingFile(ctx, client, acc, itemCopy, lfCopy); err != nil {
+						e.logAndPublish(acc.ID, "sync_error", "error", itemCopy.LocalRelPath, "Erro no upload: "+err.Error(), 0)
+					}
+				})
 				continue
 			}
 			if !localChanged && remoteChanged {
-				if err := e.downloadItemToLocal(ctx, client, acc, rn.file, it.LocalRelPath, it.Section, it.SharedDriveID, it.ParentDriveID); err != nil {
-					e.logAndPublish(acc.ID, "sync_error", "error", it.LocalRelPath, "Erro no download: "+err.Error(), 0)
-				}
+				itemCopy := it
+				fileCopy := rn.file
+				transferTasks = append(transferTasks, func() {
+					if err := e.downloadItemToLocal(ctx, client, acc, fileCopy, itemCopy.LocalRelPath, itemCopy.Section, itemCopy.SharedDriveID, itemCopy.ParentDriveID); err != nil {
+						e.logAndPublish(acc.ID, "sync_error", "error", itemCopy.LocalRelPath, "Erro no download: "+err.Error(), 0)
+					}
+				})
 				continue
 			}
 			// Both changed: check if content is actually identical
@@ -253,6 +277,8 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		}
 	}
 
+	runWorkerPool(ctx, workers, transferTasks, func(fn func()) { fn() })
+
 	// 5. Process local deletions with Mass-Delete Circuit Breaker
 	if len(localDeletions) > 0 {
 		threshold := settings.MassDeleteThreshold
@@ -307,6 +333,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 		return strings.Count(newRemotes[i].localRelPath, "/") < strings.Count(newRemotes[j].localRelPath, "/")
 	})
 
+	var newRemoteFiles []*remoteNode
 	for _, rn := range newRemotes {
 		if rn.isFolder {
 			abs, err := ignore.SafeJoin(acc.LocalRootPath, rn.localRelPath)
@@ -334,18 +361,26 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 			baselineByRelPath[rn.localRelPath] = store.SyncItem{DriveFileID: rn.file.ID, LocalRelPath: rn.localRelPath}
 			continue
 		}
-		if err := e.downloadItemToLocal(ctx, client, acc, rn.file, rn.localRelPath, rn.section, rn.sharedDriveID, rn.parentID); err != nil {
-			e.logAndPublish(acc.ID, "sync_error", "error", rn.localRelPath, "Erro ao baixar arquivo: "+err.Error(), 0)
-		} else {
-			baselineByRelPath[rn.localRelPath] = store.SyncItem{DriveFileID: rn.file.ID, LocalRelPath: rn.localRelPath}
-		}
+		newRemoteFiles = append(newRemoteFiles, rn)
 	}
 
-	// 7. Upload new local items (folders first, then files)
+	var baselineMu sync.Mutex
+	runWorkerPool(ctx, workers, newRemoteFiles, func(rn *remoteNode) {
+		if err := e.downloadItemToLocal(ctx, client, acc, rn.file, rn.localRelPath, rn.section, rn.sharedDriveID, rn.parentID); err != nil {
+			e.logAndPublish(acc.ID, "sync_error", "error", rn.localRelPath, "Erro ao baixar arquivo: "+err.Error(), 0)
+			return
+		}
+		baselineMu.Lock()
+		baselineByRelPath[rn.localRelPath] = store.SyncItem{DriveFileID: rn.file.ID, LocalRelPath: rn.localRelPath}
+		baselineMu.Unlock()
+	})
+
+	// 7. Upload new local items (folders first sequentially, then files via worker pool)
 	// Refresh localMap so newly downloaded files aren't re-uploaded
 	localMap, err = scanLocalTree(acc.LocalRootPath, matcher)
 	if err == nil {
-		var newLocals []localFileInfo
+		var newLocalDirs []localFileInfo
+		var newLocalFiles []localFileInfo
 		for rel, lf := range localMap {
 			if isSectionRoot(rel) {
 				continue
@@ -356,25 +391,41 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 			if openConflictPaths[rel] {
 				continue
 			}
-			newLocals = append(newLocals, lf)
-		}
-		sort.Slice(newLocals, func(i, j int) bool {
-			if newLocals[i].isDir != newLocals[j].isDir {
-				return newLocals[i].isDir
+			if lf.isDir {
+				newLocalDirs = append(newLocalDirs, lf)
+			} else {
+				newLocalFiles = append(newLocalFiles, lf)
 			}
-			return strings.Count(newLocals[i].relPath, "/") < strings.Count(newLocals[j].relPath, "/")
+		}
+		sort.Slice(newLocalDirs, func(i, j int) bool {
+			return strings.Count(newLocalDirs[i].relPath, "/") < strings.Count(newLocalDirs[j].relPath, "/")
 		})
 
-		for _, lf := range newLocals {
+		for _, lf := range newLocalDirs {
 			if err := e.uploadNewLocalItem(ctx, client, acc, lf, baselineByRelPath); err != nil {
-				e.logAndPublish(acc.ID, "sync_error", "error", lf.relPath, "Erro ao enviar novo item: "+err.Error(), 0)
+				e.logAndPublish(acc.ID, "sync_error", "error", lf.relPath, "Erro ao enviar nova pasta: "+err.Error(), 0)
 			}
 		}
+
+		// Snapshot baselineByRelPath for concurrent file uploads (all parent folders are already created).
+		baselineSnapshot := make(map[string]store.SyncItem, len(baselineByRelPath))
+		for k, v := range baselineByRelPath {
+			baselineSnapshot[k] = v
+		}
+		runWorkerPool(ctx, workers, newLocalFiles, func(lf localFileInfo) {
+			if err := e.uploadNewLocalItem(ctx, client, acc, lf, baselineSnapshot); err != nil {
+				e.logAndPublish(acc.ID, "sync_error", "error", lf.relPath, "Erro ao enviar novo arquivo: "+err.Error(), 0)
+			}
+		})
 	}
 
 	// 8. Update account metadata & status
 	about, aboutErr := client.About(ctx)
-	startTok, tokErr := client.GetStartPageToken(ctx)
+	startTok := nextChangeToken
+	var tokErr error
+	if startTok == "" {
+		startTok, tokErr = client.GetStartPageToken(ctx)
+	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	used := acc.QuotaUsedBytes
 	total := acc.QuotaTotalBytes
@@ -632,7 +683,7 @@ func (e *Engine) downloadItemToLocal(ctx context.Context, client drive.Client, a
 		switch acc.GoogleDocsMode {
 		case "export_office", "export_pdf":
 			exportMime, _ := drive.ExportTarget(f.MimeType, acc.GoogleDocsMode)
-			writeErr = client.ExportFile(ctx, f.ID, exportMime, tmpFile)
+			writeErr = client.ExportFile(ctx, f.ID, exportMime, NewLimitedWriter(ctx, tmpFile, e.limiter))
 			action = "export_doc"
 		default: // shortcut
 			shortcut := map[string]string{
@@ -646,10 +697,11 @@ func (e *Engine) downloadItemToLocal(ctx context.Context, client drive.Client, a
 			action = "shortcut_doc"
 		}
 	} else {
-		writeErr = client.DownloadFile(ctx, f.ID, tmpFile)
+		writeErr = client.DownloadFile(ctx, f.ID, NewLimitedWriter(ctx, tmpFile, e.limiter))
 	}
 	_ = tmpFile.Close()
 	if writeErr != nil {
+		e.transferErrors.Add(1)
 		_ = os.Remove(tmpPath)
 		return writeErr
 	}
@@ -686,6 +738,7 @@ func (e *Engine) downloadItemToLocal(ctx context.Context, client drive.Client, a
 	if err != nil {
 		return err
 	}
+	e.transferBytesDown.Add(size)
 	e.logAndPublish(acc.ID, action, "success", relPath, "Sincronizado da nuvem", size)
 	return nil
 }
@@ -697,10 +750,12 @@ func (e *Engine) uploadExistingFile(ctx context.Context, client drive.Client, ac
 	}
 	defer f.Close()
 
-	updated, err := client.UpdateFileContent(ctx, it.DriveFileID, it.MimeType, f)
+	updated, err := client.UpdateFileContent(ctx, it.DriveFileID, it.MimeType, NewLimitedReader(ctx, f, e.limiter))
 	if err != nil {
+		e.transferErrors.Add(1)
 		return err
 	}
+	e.transferBytesUp.Add(lf.size)
 	it.BaselineMD5 = lf.md5Hex
 	it.BaselineLocalSize = lf.size
 	it.BaselineLocalMtimeNs = lf.mtimeNs
@@ -757,10 +812,12 @@ func (e *Engine) uploadNewLocalItem(ctx context.Context, client drive.Client, ac
 	if mt == "" {
 		mt = "application/octet-stream"
 	}
-	created, err := client.UploadNewFile(ctx, baseName, parentDriveID, sharedDriveID, mt, f)
+	created, err := client.UploadNewFile(ctx, baseName, parentDriveID, sharedDriveID, mt, NewLimitedReader(ctx, f, e.limiter))
 	if err != nil {
+		e.transferErrors.Add(1)
 		return err
 	}
+	e.transferBytesUp.Add(lf.size)
 	si := store.SyncItem{
 		AccountID:             acc.ID,
 		Section:               section,
@@ -866,4 +923,188 @@ func (e *Engine) handleConcurrentConflict(ctx context.Context, client drive.Clie
 	})
 	e.notifyIfEnabled("TuxDrive: Conflito detectado", "Ambos os lados alteraram "+it.LocalRelPath+". Cópia local preservada.", "normal")
 	return nil
+}
+
+func clampWorkers(n int) int {
+	if n <= 0 {
+		return 4
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
+}
+
+func runWorkerPool[T any](ctx context.Context, workers int, items []T, fn func(T)) {
+	if len(items) == 0 {
+		return
+	}
+	if workers <= 1 || len(items) == 1 {
+		for _, it := range items {
+			if ctx.Err() != nil {
+				return
+			}
+			fn(it)
+		}
+		return
+	}
+	if workers > len(items) {
+		workers = len(items)
+	}
+	ch := make(chan T, len(items))
+	for _, it := range items {
+		ch <- it
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for it := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				fn(it)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (e *Engine) fetchAllChanges(ctx context.Context, client drive.Client, startToken string) ([]drive.ChangeItem, string, error) {
+	var all []drive.ChangeItem
+	tok := startToken
+	for pageCount := 0; pageCount < 200; pageCount++ {
+		page, err := client.ListChanges(ctx, tok)
+		if err != nil {
+			return nil, "", err
+		}
+		all = append(all, page.Changes...)
+		if page.NextPageToken == "" {
+			newTok := page.NewStartPageToken
+			if newTok == "" {
+				newTok = tok
+			}
+			return all, newTok, nil
+		}
+		tok = page.NextPageToken
+	}
+	return nil, "", errors.New("changes pagination limit exceeded; fallback to full scan")
+}
+
+func (e *Engine) resolveRemoteNodesIncremental(
+	ctx context.Context,
+	client drive.Client,
+	acc store.Account,
+	matcher *ignore.Matcher,
+	baselineItems []store.SyncItem,
+) (map[string]*remoteNode, string, bool, error) {
+	if strings.TrimSpace(acc.StartPageToken) == "" || len(baselineItems) == 0 {
+		nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+		return nodes, "", false, err
+	}
+
+	changes, newTok, chErr := e.fetchAllChanges(ctx, client, acc.StartPageToken)
+	if chErr != nil {
+		e.logAndPublish(acc.ID, "sync_info", "warning", "", "Changes API indisponível; executando varredura completa: "+chErr.Error(), 0)
+		nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+		return nodes, "", false, err
+	}
+
+	nodes := make(map[string]*remoteNode, len(baselineItems))
+	baselineByID := make(map[string]store.SyncItem, len(baselineItems))
+	for _, it := range baselineItems {
+		baselineByID[it.DriveFileID] = it
+		var parents []string
+		if it.ParentDriveID != "" {
+			parents = []string{it.ParentDriveID}
+		}
+		nodes[it.DriveFileID] = &remoteNode{
+			file: drive.DriveFile{
+				ID:           it.DriveFileID,
+				Name:         it.RemoteName,
+				MimeType:     it.MimeType,
+				WebViewLink:  it.WebViewLink,
+				Size:         it.BaselineLocalSize,
+				MD5Checksum:  it.BaselineMD5,
+				Version:      it.BaselineRemoteVersion,
+				ModifiedTime: it.BaselineRemoteMtime,
+				Parents:      parents,
+				DriveID:      it.SharedDriveID,
+			},
+			section:       it.Section,
+			sharedDriveID: it.SharedDriveID,
+			parentID:      it.ParentDriveID,
+			localRelPath:  it.LocalRelPath,
+			isFolder:      it.IsFolder,
+			isGoogleDoc:   it.IsGoogleDoc,
+		}
+	}
+
+	if len(changes) == 0 {
+		return nodes, newTok, true, nil
+	}
+
+	for _, ch := range changes {
+		if ch.Removed || (ch.File != nil && ch.File.Trashed) {
+			if existing, ok := baselineByID[ch.FileID]; ok && existing.IsFolder {
+				nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+				return nodes, newTok, false, err
+			}
+			delete(nodes, ch.FileID)
+			continue
+		}
+		if ch.File == nil {
+			continue
+		}
+		if ch.File.MimeType == drive.MimeFolder {
+			nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+			return nodes, newTok, false, err
+		}
+		if existing, ok := nodes[ch.File.ID]; ok {
+			parentChanged := len(ch.File.Parents) > 0 && ch.File.Parents[0] != existing.parentID
+			if ch.File.Name != existing.file.Name || parentChanged {
+				nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+				return nodes, newTok, false, err
+			}
+			existing.file = *ch.File
+			continue
+		}
+
+		// New remote file: resolve parent from known baseline/root
+		parentID := "root"
+		if len(ch.File.Parents) > 0 {
+			parentID = ch.File.Parents[0]
+		}
+		var section, sharedDriveID, parentRel string
+		if parentID == "root" && acc.SyncMyDrive {
+			section = "my_drive"
+			parentRel = SectionMyDrive
+		} else if pNode, ok := nodes[parentID]; ok && pNode.isFolder {
+			section = pNode.section
+			sharedDriveID = pNode.sharedDriveID
+			parentRel = pNode.localRelPath
+		} else {
+			nodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
+			return nodes, newTok, false, err
+		}
+
+		relPath := filepath.ToSlash(filepath.Join(parentRel, drive.SanitizeName(ch.File.Name)))
+		if matcher != nil && matcher.ShouldIgnore(relPath) {
+			continue
+		}
+		nodes[ch.File.ID] = &remoteNode{
+			file:          *ch.File,
+			section:       section,
+			sharedDriveID: sharedDriveID,
+			parentID:      parentID,
+			localRelPath:  relPath,
+			isFolder:      false,
+			isGoogleDoc:   drive.IsGoogleNativeDoc(ch.File.MimeType),
+		}
+	}
+
+	return nodes, newTok, true, nil
 }

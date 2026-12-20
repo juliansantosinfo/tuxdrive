@@ -15,6 +15,18 @@ export type TreeSection = 'my_drive' | 'shared_with_me' | 'shared_drives';
 
 export type ConflictResolution = 'keep_both' | 'keep_local' | 'keep_remote';
 
+export type ScheduleAction = 'pause' | 'limit_bandwidth';
+
+export interface ScheduleRule {
+  id: string;
+  enabled: boolean;
+  days: number[];
+  startTime: string;
+  endTime: string;
+  action: ScheduleAction;
+  bandwidthLimitKbps: number;
+}
+
 export interface ApiErrorPayload {
   error: {
     code: string;
@@ -58,6 +70,8 @@ export interface GlobalSettings {
   listenAddr?: string;
   remoteAllowedHosts?: string;
   hasRemotePassword?: boolean;
+  scheduleEnabled?: boolean;
+  scheduleRules?: ScheduleRule[];
 }
 
 export interface GlobalSettingsUpdate {
@@ -74,6 +88,8 @@ export interface GlobalSettingsUpdate {
   listenAddr?: string;
   remoteAllowedHosts?: string;
   remotePassword?: string;
+  scheduleEnabled?: boolean;
+  scheduleRules?: ScheduleRule[];
 }
 
 export interface PanelAuthStatus {

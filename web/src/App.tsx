@@ -77,7 +77,11 @@ export function App() {
       setStatus(st);
       const list = accRes.accounts ?? [];
       setAccounts(list);
-      setSettings(setRes);
+      setSettings({
+        ...setRes,
+        scheduleEnabled: Boolean(setRes.scheduleEnabled),
+        scheduleRules: setRes.scheduleRules ?? [],
+      });
       setSelectedAccountId((prev) => {
         if (prev && list.some((a) => a.id === prev)) return prev;
         return list[0]?.id ?? '';

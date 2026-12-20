@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -73,6 +74,8 @@ func (s *Store) ensureDefaultSettings() error {
 		"listen_addr":              "127.0.0.1:58384",
 		"remote_allowed_hosts":     "",
 		"remote_password_enc":      "",
+		"schedule_enabled":         "false",
+		"schedule_rules_json":      "[]",
 	}
 	for k, v := range defaults {
 		if _, err := s.db.Exec(
@@ -127,6 +130,14 @@ func (s *Store) GetSettings() (AppSettings, string, error) {
 		listenAddr = "127.0.0.1:58384"
 	}
 
+	rules := []ScheduleRule{}
+	if rawRules := strings.TrimSpace(m["schedule_rules_json"]); rawRules != "" {
+		var parsed []ScheduleRule
+		if err := json.Unmarshal([]byte(rawRules), &parsed); err == nil && parsed != nil {
+			rules = parsed
+		}
+	}
+
 	settings := AppSettings{
 		OAuthClientID:          m["oauth_client_id"],
 		HasOAuthClientSecret:   strings.TrimSpace(m["oauth_client_secret_enc"]) != "",
@@ -140,6 +151,8 @@ func (s *Store) GetSettings() (AppSettings, string, error) {
 		ListenAddr:             listenAddr,
 		RemoteAllowedHosts:     m["remote_allowed_hosts"],
 		HasRemotePassword:      strings.TrimSpace(m["remote_password_enc"]) != "",
+		ScheduleEnabled:        strings.TrimSpace(m["schedule_enabled"]) == "true",
+		ScheduleRules:          rules,
 	}
 	return settings, m["oauth_client_secret_enc"], nil
 }

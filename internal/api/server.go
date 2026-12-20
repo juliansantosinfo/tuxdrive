@@ -99,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/events", s.handleSSE)
 	mux.HandleFunc("/api/v1/system/disk-check", s.handleSystemDiskCheck)
 	mux.HandleFunc("/api/v1/simulator/inject-remote-change", s.handleSimulatorInject)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.Handle("/", s.staticHandler())
 
 	return s.localOriginGuard(mux)
@@ -199,10 +200,11 @@ func (s *Server) localOriginGuard(next http.Handler) http.Handler {
 		}
 
 		p := r.URL.Path
-		if !strings.HasPrefix(p, "/api/") ||
-			p == "/api/v1/auth/panel-status" ||
-			p == "/api/v1/auth/panel-login" ||
-			p == "/api/v1/auth/panel-logout" {
+		requiresAuth := (strings.HasPrefix(p, "/api/") &&
+			p != "/api/v1/auth/panel-status" &&
+			p != "/api/v1/auth/panel-login" &&
+			p != "/api/v1/auth/panel-logout") || p == "/metrics"
+		if !requiresAuth {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -464,20 +466,23 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, st)
 	case http.MethodPut:
 		var req struct {
-			OAuthClientID          *string `json:"oauthClientId"`
-			OAuthClientSecret      *string `json:"oauthClientSecret"`
-			ClearOAuthClientSecret bool    `json:"clearOauthClientSecret"`
-			SyncIntervalSeconds    *int    `json:"syncIntervalSeconds"`
-			MaxConcurrentTransfers *int    `json:"maxConcurrentTransfers"`
-			MassDeleteThreshold    *int    `json:"massDeleteThreshold"`
-			DesktopNotifications   *bool   `json:"desktopNotifications"`
-			BandwidthLimitKbps     *int    `json:"bandwidthLimitKbps"`
-			GlobalIgnorePatterns   *string `json:"globalIgnorePatterns"`
-			RemoteAccessEnabled    *bool   `json:"remoteAccessEnabled"`
-			ListenAddr             *string `json:"listenAddr"`
-			RemoteAllowedHosts     *string `json:"remoteAllowedHosts"`
-			RemotePassword         *string `json:"remotePassword"`
+			OAuthClientID          *string               `json:"oauthClientId"`
+			OAuthClientSecret      *string               `json:"oauthClientSecret"`
+			ClearOAuthClientSecret bool                  `json:"clearOauthClientSecret"`
+			SyncIntervalSeconds    *int                  `json:"syncIntervalSeconds"`
+			MaxConcurrentTransfers *int                  `json:"maxConcurrentTransfers"`
+			MassDeleteThreshold    *int                  `json:"massDeleteThreshold"`
+			DesktopNotifications   *bool                 `json:"desktopNotifications"`
+			BandwidthLimitKbps     *int                  `json:"bandwidthLimitKbps"`
+			GlobalIgnorePatterns   *string               `json:"globalIgnorePatterns"`
+			RemoteAccessEnabled    *bool                 `json:"remoteAccessEnabled"`
+			ListenAddr             *string               `json:"listenAddr"`
+			RemoteAllowedHosts     *string               `json:"remoteAllowedHosts"`
+			RemotePassword         *string               `json:"remotePassword"`
+			ScheduleEnabled        *bool                 `json:"scheduleEnabled"`
+			ScheduleRules          *[]store.ScheduleRule `json:"scheduleRules"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return
@@ -514,6 +519,21 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				newRemotePassEnc = enc
 				hasNewRemotePass = true
+			}
+		}
+
+		if req.MaxConcurrentTransfers != nil && (*req.MaxConcurrentTransfers < 1 || *req.MaxConcurrentTransfers > 16) {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "maxConcurrentTransfers deve estar entre 1 e 16.")
+			return
+		}
+		if req.BandwidthLimitKbps != nil && *req.BandwidthLimitKbps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "bandwidthLimitKbps deve ser >= 0.")
+			return
+		}
+		if req.ScheduleRules != nil {
+			if err := syncer.ValidateScheduleRules(*req.ScheduleRules); err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE", err.Error())
+				return
 			}
 		}
 
@@ -572,6 +592,23 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RemoteAccessEnabled != nil {
 			_ = s.Engine.Store.SetSetting("remote_access_enabled", strconv.FormatBool(*req.RemoteAccessEnabled))
+		}
+		if req.ScheduleEnabled != nil {
+			_ = s.Engine.Store.SetSetting("schedule_enabled", strconv.FormatBool(*req.ScheduleEnabled))
+		}
+		if req.MaxConcurrentTransfers != nil && (*req.MaxConcurrentTransfers < 1 || *req.MaxConcurrentTransfers > 16) {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "maxConcurrentTransfers deve estar entre 1 e 16.")
+			return
+		}
+		if req.BandwidthLimitKbps != nil && *req.BandwidthLimitKbps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "bandwidthLimitKbps deve ser >= 0.")
+			return
+		}
+		if req.ScheduleRules != nil {
+			b, err := json.Marshal(*req.ScheduleRules)
+			if err == nil {
+				_ = s.Engine.Store.SetSetting("schedule_rules_json", string(b))
+			}
 		}
 		st, _, err := s.Engine.Store.GetSettings()
 		if err != nil {
@@ -1177,6 +1214,7 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 			LocalRootPath    string `json:"localRootPath"`
 			Mode             string `json:"mode"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return
@@ -1263,6 +1301,7 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 		var req struct {
 			Action string `json:"action"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return
@@ -1308,6 +1347,7 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 			Rules                       []store.SelectiveSyncRule `json:"rules"`
 			RemoveUnselectedLocalCopies bool                      `json:"removeUnselectedLocalCopies"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return

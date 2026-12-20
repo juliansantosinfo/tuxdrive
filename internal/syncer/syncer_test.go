@@ -1,15 +1,20 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tuxdrive/tuxdrive/internal/crypto"
 	"github.com/tuxdrive/tuxdrive/internal/drive"
@@ -503,5 +508,185 @@ func TestRefreshAccountQuotaAndCheckDiskSpace(t *testing.T) {
 	}
 	if insRes.Sufficient || insRes.Status != "insufficient" {
 		t.Fatalf("expected insufficient status, got %+v", insRes)
+	}
+}
+
+func TestEvaluateScheduleAndOvernightWindow(t *testing.T) {
+	rules := []store.ScheduleRule{
+		{
+			ID:                 "night-pause",
+			Enabled:            true,
+			Days:               []int{1}, // Monday
+			StartTime:          "22:00",
+			EndTime:            "06:00",
+			Action:             "pause",
+			BandwidthLimitKbps: 0,
+		},
+		{
+			ID:                 "work-limit",
+			Enabled:            true,
+			Days:               []int{1, 2, 3, 4, 5},
+			StartTime:          "09:00",
+			EndTime:            "18:00",
+			Action:             "limit_bandwidth",
+			BandwidthLimitKbps: 512,
+		},
+	}
+	if err := ValidateScheduleRules(rules); err != nil {
+		t.Fatalf("ValidateScheduleRules: %v", err)
+	}
+
+	// Monday 23:30 -> matches overnight pause
+	monNight := time.Date(2026, 12, 21, 23, 30, 0, 0, time.Local)
+	dec := EvaluateSchedule(monNight, true, rules)
+	if !dec.Paused {
+		t.Fatalf("expected Paused=true at Monday 23:30")
+	}
+
+	// Tuesday 03:00 -> still inside Monday's overnight window!
+	tueEarly := time.Date(2026, 12, 22, 3, 0, 0, 0, time.Local)
+	dec = EvaluateSchedule(tueEarly, true, rules)
+	if !dec.Paused {
+		t.Fatalf("expected Paused=true at Tuesday 03:00 (Monday overnight carryover)")
+	}
+
+	// Tuesday 10:00 -> matches work-limit
+	tueWork := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)
+	dec = EvaluateSchedule(tueWork, true, rules)
+	if dec.Paused || dec.BandwidthLimitKbps != 512 {
+		t.Fatalf("expected BandwidthLimitKbps=512, got %+v", dec)
+	}
+
+	// Disabled schedule -> no-op
+	dec = EvaluateSchedule(monNight, false, rules)
+	if dec.Paused || dec.BandwidthLimitKbps != 0 {
+		t.Fatalf("expected zero decision when disabled, got %+v", dec)
+	}
+
+	// Validation errors
+	if err := ValidateScheduleRules([]store.ScheduleRule{{ID: "bad", Days: []int{7}, StartTime: "09:00", EndTime: "10:00", Action: "pause"}}); err == nil {
+		t.Fatal("expected error for day=7")
+	}
+	if err := ValidateScheduleRules([]store.ScheduleRule{{ID: "bad", StartTime: "25:00", EndTime: "10:00", Action: "pause"}}); err == nil {
+		t.Fatal("expected error for 25:00")
+	}
+	if err := ValidateScheduleRules([]store.ScheduleRule{{ID: "bad", StartTime: "09:00", EndTime: "10:00", Action: "invalid"}}); err == nil {
+		t.Fatal("expected error for invalid action")
+	}
+	tooMany := make([]store.ScheduleRule, MaxScheduleRules+1)
+	if err := ValidateScheduleRules(tooMany); err == nil {
+		t.Fatal("expected error for >20 rules")
+	}
+}
+
+func TestBandwidthLimiterAndWorkerPool(t *testing.T) {
+	if MinPositiveKbps(0, 512) != 512 || MinPositiveKbps(1024, 512) != 512 || MinPositiveKbps(0, 0) != 0 {
+		t.Fatal("MinPositiveKbps failed")
+	}
+	if clampWorkers(0) != 4 || clampWorkers(32) != 16 || clampWorkers(6) != 6 {
+		t.Fatal("clampWorkers failed")
+	}
+
+	lim := NewBandwidthLimiter(1000)
+	if lim.LimitKbps() != 1000 {
+		t.Fatalf("LimitKbps = %d, want 1000", lim.LimitKbps())
+	}
+
+	tmp := filepath.Join(t.TempDir(), "bw.bin")
+	payload := bytes.Repeat([]byte("Z"), 4096)
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	f, err := os.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	lr := NewLimitedReader(context.Background(), f, lim)
+	rs, ok := lr.(io.ReadSeeker)
+	if !ok {
+		t.Fatal("expected NewLimitedReader to preserve io.ReadSeeker")
+	}
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	got, err := io.ReadAll(lr)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("limited read mismatch: len=%d err=%v", len(got), err)
+	}
+
+	var out bytes.Buffer
+	lw := NewLimitedWriter(context.Background(), &out, lim)
+	if _, err := lw.Write([]byte("hello")); err != nil || out.String() != "hello" {
+		t.Fatalf("limited write failed: %q err=%v", out.String(), err)
+	}
+
+	var count atomic.Int32
+	items := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	runWorkerPool(context.Background(), 4, items, func(v int) {
+		count.Add(int32(v))
+	})
+	if count.Load() != 36 {
+		t.Fatalf("worker pool sum = %d, want 36", count.Load())
+	}
+}
+
+type failingChangesClient struct {
+	drive.Client
+}
+
+func (f *failingChangesClient) ListChanges(ctx context.Context, pageToken string) (drive.ChangesPage, error) {
+	return drive.ChangesPage{}, errors.New("410 Gone: startPageToken expired")
+}
+
+func TestIncrementalChangesAPIAndFallback(t *testing.T) {
+	eng, sim, tmp := setupTestEngine(t)
+	ctx := context.Background()
+
+	acc := addSimAccount(t, eng, sim, "acc_inc", "inc@example.com", filepath.Join(tmp, "inc"), "shortcut")
+
+	// 1. Initial full sync populates baseline and startPageToken
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("initial SyncAccount: %v", err)
+	}
+	accAfter, err := eng.Store.GetAccount(acc.ID)
+	if err != nil || accAfter.StartPageToken == "" {
+		t.Fatalf("expected non-empty StartPageToken, got %q err=%v", accAfter.StartPageToken, err)
+	}
+
+	// 2. Second sync with zero changes uses incremental path
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("zero-change incremental SyncAccount: %v", err)
+	}
+
+	// 3. Inject remote file change and verify incremental sync downloads it
+	_, _, err = sim.InjectRemoteChange(drive.InjectChangeRequest{
+		AccountEmail:  "inc@example.com",
+		Section:       "my_drive",
+		RemoteRelPath: "incremental_note.txt",
+		Operation:     "create",
+		Content:       "via-changes-api",
+	})
+	if err != nil {
+		t.Fatalf("InjectRemoteChange: %v", err)
+	}
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("incremental SyncAccount with change: %v", err)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(acc.LocalRootPath, SectionMyDrive, "incremental_note.txt"))
+	if err != nil || string(gotBytes) != "via-changes-api" {
+		t.Fatalf("expected incremental_note.txt locally, got %q err=%v", string(gotBytes), err)
+	}
+
+	// 4. Fallback when ListChanges fails (410 expired)
+	realClient, err := eng.ClientForAccount(accAfter)
+	if err != nil {
+		t.Fatalf("ClientForAccount: %v", err)
+	}
+	baseline, _ := eng.Store.ListSyncItems(acc.ID)
+	nodes, _, usedInc, err := eng.resolveRemoteNodesIncremental(ctx, &failingChangesClient{Client: realClient}, accAfter, nil, baseline)
+	if err != nil || usedInc || len(nodes) == 0 {
+		t.Fatalf("expected fallback to full snapshot on ListChanges error, got usedInc=%v len=%d err=%v", usedInc, len(nodes), err)
 	}
 }

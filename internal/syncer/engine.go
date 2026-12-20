@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -50,12 +51,35 @@ type TreeItem struct {
 	LocalRelPath string `json:"localRelPath"`
 }
 
+// EngineMetrics holds a point-in-time snapshot of syncer metrics for Prometheus exposition.
+type EngineMetrics struct {
+	UptimeSeconds         float64
+	SyncCyclesSuccess     int64
+	SyncCyclesError       int64
+	LastSyncDurationSec   float64
+	TransferBytesUp       int64
+	TransferBytesDown     int64
+	TransferErrors        int64
+	BandwidthLimitKbps    int
+	SchedulePaused        bool
+}
+
 // Engine orchestrates multi-account 3-way synchronization, local watchers, conflicts, and circuit breakers.
 type Engine struct {
 	Store     *store.Store
 	Vault     *crypto.Vault
 	Simulator *drive.Simulator
 	Events    *EventBus
+
+	startedAt          time.Time
+	limiter            *BandwidthLimiter
+	syncCyclesSuccess  atomic.Int64
+	syncCyclesError    atomic.Int64
+	lastSyncDurationNs atomic.Int64
+	transferBytesUp    atomic.Int64
+	transferBytesDown  atomic.Int64
+	transferErrors     atomic.Int64
+	schedulePaused     atomic.Bool
 
 	mu       sync.Mutex
 	accLocks map[string]*sync.Mutex
@@ -70,9 +94,33 @@ func NewEngine(st *store.Store, vault *crypto.Vault, sim *drive.Simulator) *Engi
 		Vault:     vault,
 		Simulator: sim,
 		Events:    NewEventBus(),
+		startedAt: time.Now(),
+		limiter:   NewBandwidthLimiter(0),
 		accLocks:  make(map[string]*sync.Mutex),
 		watchers:  make(map[string]context.CancelFunc),
 	}
+}
+
+// MetricsSnapshot returns a thread-safe snapshot of engine metrics.
+func (e *Engine) MetricsSnapshot() EngineMetrics {
+	return EngineMetrics{
+		UptimeSeconds:       time.Since(e.startedAt).Seconds(),
+		SyncCyclesSuccess:   e.syncCyclesSuccess.Load(),
+		SyncCyclesError:     e.syncCyclesError.Load(),
+		LastSyncDurationSec: float64(e.lastSyncDurationNs.Load()) / float64(time.Second),
+		TransferBytesUp:     e.transferBytesUp.Load(),
+		TransferBytesDown:   e.transferBytesDown.Load(),
+		TransferErrors:      e.transferErrors.Load(),
+		BandwidthLimitKbps:  e.limiter.LimitKbps(),
+		SchedulePaused:      e.schedulePaused.Load(),
+	}
+}
+
+func (e *Engine) applyEffectiveBandwidthAndSchedule(settings store.AppSettings) ScheduleDecision {
+	dec := EvaluateSchedule(time.Now(), settings.ScheduleEnabled, settings.ScheduleRules)
+	e.schedulePaused.Store(dec.Paused)
+	e.limiter.SetLimitKbps(MinPositiveKbps(settings.BandwidthLimitKbps, dec.BandwidthLimitKbps))
+	return dec
 }
 
 func (e *Engine) accountMutex(accountID string) *sync.Mutex {
@@ -101,14 +149,21 @@ func (e *Engine) Start(ctx context.Context) {
 		for {
 			settings, _, err := e.Store.GetSettings()
 			interval := 30 * time.Second
-			if err == nil && settings.SyncIntervalSeconds > 0 {
-				interval = time.Duration(settings.SyncIntervalSeconds) * time.Second
+			paused := false
+			if err == nil {
+				if settings.SyncIntervalSeconds > 0 {
+					interval = time.Duration(settings.SyncIntervalSeconds) * time.Second
+				}
+				dec := e.applyEffectiveBandwidthAndSchedule(settings)
+				paused = dec.Paused
 			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(interval):
-				e.SyncAllActive(ctx)
+				if !paused {
+					e.SyncAllActive(ctx)
+				}
 			}
 		}
 	}()

@@ -83,6 +83,8 @@ function makeSettings(overrides: Partial<GlobalSettings> = {}): GlobalSettings {
     desktopNotifications: true,
     bandwidthLimitKbps: 0,
     globalIgnorePatterns: '.tuxdrive/**\n*.swp',
+    scheduleEnabled: false,
+    scheduleRules: [],
     ...overrides,
   };
 }
@@ -1021,5 +1023,67 @@ describe('TuxDrive Web UI', () => {
         { timeout: 2000 },
       ),
     ).toBeInTheDocument();
+  });
+
+  it('permite ativar agendamento, adicionar e editar regra de horário e salvar em PUT /api/v1/settings', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+
+    await screen.findByText('julian@simulador.local');
+    await user.click(screen.getByRole('button', { name: 'Configurações Globais' }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Agendamento e Janelas de Horário')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByLabelText('Ativar agendamento de horários'));
+    await user.click(within(dialog).getByRole('button', { name: 'Adicionar regra' }));
+
+    expect(within(dialog).getByText('Regra 1')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Sáb' }));
+
+    const startInput = within(dialog).getByLabelText('Início');
+    await user.clear(startInput);
+    await user.type(startInput, '08:30');
+
+    const endInput = within(dialog).getByLabelText('Fim');
+    await user.clear(endInput);
+    await user.type(endInput, '17:30');
+
+    await user.selectOptions(within(dialog).getByLabelText('Ação na janela'), 'limit_bandwidth');
+
+    const bwInput = within(dialog).getByLabelText('Limite de banda (KB/s)');
+    await user.clear(bwInput);
+    await user.type(bwInput, '256');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Salvar Configurações' }));
+
+    await waitFor(() => {
+      const putCall = state.calls.find((c) => c.url === '/api/v1/settings' && c.method === 'PUT');
+      expect(putCall).toBeDefined();
+      const payload = putCall?.body as {
+        scheduleEnabled: boolean;
+        scheduleRules: Array<{
+          enabled: boolean;
+          days: number[];
+          startTime: string;
+          endTime: string;
+          action: string;
+          bandwidthLimitKbps: number;
+        }>;
+      };
+      expect(payload.scheduleEnabled).toBe(true);
+      expect(payload.scheduleRules).toHaveLength(1);
+      expect(payload.scheduleRules[0]).toMatchObject({
+        enabled: true,
+        days: [1, 2, 3, 4, 5, 6],
+        startTime: '08:30',
+        endTime: '17:30',
+        action: 'limit_bandwidth',
+        bandwidthLimitKbps: 256,
+      });
+    });
   });
 });
