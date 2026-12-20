@@ -114,6 +114,8 @@ interface MockBackendState {
   treeItems: TreeItem[];
   conflicts: Conflict[];
   activities: ActivityItem[];
+  panelAuthRequired?: boolean;
+  panelAuthenticated?: boolean;
   calls: { method: string; url: string; body?: unknown }[];
 }
 
@@ -139,6 +141,8 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
     ],
     conflicts: initial.conflicts ?? [],
     activities: initial.activities ?? [],
+    panelAuthRequired: initial.panelAuthRequired ?? false,
+    panelAuthenticated: initial.panelAuthenticated ?? true,
     calls: [],
   };
 
@@ -155,6 +159,30 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
           status,
           headers: { 'Content-Type': 'application/json' },
         });
+
+      if (url === '/api/v1/auth/panel-status' && method === 'GET') {
+        return json({
+          authRequired: Boolean(state.panelAuthRequired),
+          authenticated: Boolean(state.panelAuthenticated),
+          remoteAccessEnabled: Boolean(state.panelAuthRequired),
+          listenAddr: state.panelAuthRequired ? '0.0.0.0:8384' : '127.0.0.1:8384',
+          activeListenAddr: state.panelAuthRequired ? '0.0.0.0:8384' : '127.0.0.1:8384',
+          restartRequired: false,
+        });
+      }
+
+      if (url === '/api/v1/auth/panel-login' && method === 'POST') {
+        if (body.password === 'segredo123') {
+          state.panelAuthenticated = true;
+          return json({ ok: true, authenticated: true });
+        }
+        return json({ error: { code: 'INVALID_PASSWORD', message: 'Senha incorreta.' } }, 401);
+      }
+
+      if (url === '/api/v1/auth/panel-logout' && method === 'POST') {
+        state.panelAuthenticated = false;
+        return json({ ok: true });
+      }
 
       if (url === '/api/v1/status' && method === 'GET') {
         return json(makeStatus(state.accounts, state.settings));
@@ -201,6 +229,36 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
           authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
           callbackUrl: 'http://127.0.0.1:43125/oauth/callback',
           account: null,
+        });
+      }
+
+      if (url === '/api/v1/auth/sessions/auth_google_01/complete' && method === 'POST') {
+        const googleAcc = makeAccount({
+          id: 'acc_google_remoto',
+          email: 'remoto@gmail.com',
+          displayName: 'Remoto Google',
+          provider: 'google',
+          localRootPath: '/home/julian/TuxDrive/google',
+        });
+        state.accounts.push(googleAcc);
+        return json({
+          sessionId: 'auth_google_01',
+          status: 'completed',
+          error: '',
+          account: googleAcc,
+        });
+      }
+
+      if (url.endsWith('/relocate') && method === 'POST') {
+        const previousPath = state.accounts[0]?.localRootPath || '';
+        if (state.accounts[0]) {
+          state.accounts[0].localRootPath = body.newLocalRootPath;
+        }
+        return json({
+          account: state.accounts[0],
+          previousPath,
+          newPath: body.newLocalRootPath,
+          mode: body.mode,
         });
       }
 
@@ -643,5 +701,99 @@ describe('TuxDrive Web UI', () => {
     expect(
       within(dialog).getByText(/Atenção na tela do Google: marque a caixinha/i),
     ).toBeInTheDocument();
+  });
+
+  it('exibe PanelLoginScreen quando acesso remoto exige senha e desbloqueia com panelLogin', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [makeAccount()],
+      panelAuthRequired: true,
+      panelAuthenticated: false,
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('Painel Remoto TuxDrive')).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(0);
+
+    await user.type(screen.getByLabelText('Senha do painel'), 'segredo123');
+    await user.click(screen.getByRole('button', { name: 'Entrar no Painel' }));
+
+    expect(await screen.findByText('julian@simulador.local')).toBeInTheDocument();
+    expect(
+      state.calls.some((c) => c.url === '/api/v1/auth/panel-login' && c.method === 'POST'),
+    ).toBe(true);
+    expect(screen.getByRole('button', { name: /Sair/i })).toBeInTheDocument();
+  });
+
+  it('permite concluir OAuth2 Google manualmente colando URL de callback em servidor remoto', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [],
+      settings: makeSettings({
+        oauthClientId: 'saved-id.apps.googleusercontent.com',
+        hasOauthClientSecret: true,
+      }),
+    });
+
+    render(<App />);
+
+    await screen.findByText('Bem-vindo ao TuxDrive');
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /Conta Google Real/i }));
+    await user.click(within(dialog).getByRole('button', { name: 'Conectar com Google' }));
+
+    const callbackInput = await within(dialog).findByLabelText('URL de retorno do Google OAuth2');
+    expect(
+      within(dialog).getByRole('link', { name: /Abrir página de login do Google/i }),
+    ).toBeInTheDocument();
+
+    await user.type(callbackInput, 'http://127.0.0.1:43125/oauth/callback?code=abc123');
+    await user.click(within(dialog).getByRole('button', { name: 'Concluir Conexão' }));
+
+    expect(await screen.findByText('remoto@gmail.com')).toBeInTheDocument();
+    expect(
+      state.calls.some(
+        (c) =>
+          c.url === '/api/v1/auth/sessions/auth_google_01/complete' &&
+          c.method === 'POST',
+      ),
+    ).toBe(true);
+  });
+
+  it('altera pasta local da conta via modal Alterar Pasta Local e envia POST /relocate', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+
+    await screen.findByText('julian@simulador.local');
+    await user.click(screen.getByRole('tab', { name: 'Configurações' }));
+
+    await user.click(screen.getByRole('button', { name: 'Alterar Pasta Local...' }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(
+      within(dialog).getByText('Alterar pasta local de julian@simulador.local'),
+    ).toBeInTheDocument();
+
+    const pathInput = within(dialog).getByLabelText('Novo diretório no computador ou servidor');
+    await user.clear(pathInput);
+    await user.type(pathInput, '/mnt/storage/GoogleDrive');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Confirmar Alteração' }));
+
+    await waitFor(() => {
+      const relocateCall = state.calls.find((c) => c.url.endsWith('/relocate') && c.method === 'POST');
+      expect(relocateCall).toBeDefined();
+      expect(relocateCall?.body).toEqual({
+        newLocalRootPath: '/mnt/storage/GoogleDrive',
+        mode: 'move',
+      });
+    });
+
+    expect(await screen.findByText('/mnt/storage/GoogleDrive')).toBeInTheDocument();
   });
 });

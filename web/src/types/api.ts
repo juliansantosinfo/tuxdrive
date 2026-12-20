@@ -50,6 +50,10 @@ export interface GlobalSettings {
   desktopNotifications: boolean;
   bandwidthLimitKbps: number;
   globalIgnorePatterns: string;
+  remoteAccessEnabled?: boolean;
+  listenAddr?: string;
+  remoteAllowedHosts?: string;
+  hasRemotePassword?: boolean;
 }
 
 export interface GlobalSettingsUpdate {
@@ -61,6 +65,31 @@ export interface GlobalSettingsUpdate {
   desktopNotifications?: boolean;
   bandwidthLimitKbps?: number;
   globalIgnorePatterns?: string;
+  remoteAccessEnabled?: boolean;
+  listenAddr?: string;
+  remoteAllowedHosts?: string;
+  remotePassword?: string;
+}
+
+export interface PanelAuthStatus {
+  authRequired: boolean;
+  authenticated: boolean;
+  remoteAccessEnabled: boolean;
+  listenAddr: string;
+  activeListenAddr: string;
+  restartRequired: boolean;
+}
+
+export interface RelocateAccountRequest {
+  newLocalRootPath: string;
+  mode: 'move' | 'fresh';
+}
+
+export interface RelocateAccountResponse {
+  account: Account;
+  previousPath: string;
+  newPath: string;
+  mode: 'move' | 'fresh';
 }
 
 export interface Account {

@@ -10,6 +10,10 @@ type AppSettings struct {
 	DesktopNotifications   bool   `json:"desktopNotifications"`
 	BandwidthLimitKbps     int    `json:"bandwidthLimitKbps"`
 	GlobalIgnorePatterns   string `json:"globalIgnorePatterns"`
+	RemoteAccessEnabled    bool   `json:"remoteAccessEnabled"`
+	ListenAddr             string `json:"listenAddr"`
+	RemoteAllowedHosts     string `json:"remoteAllowedHosts"`
+	HasRemotePassword      bool   `json:"hasRemotePassword"`
 }
 
 // Account represents a connected Google Drive or Simulator account.

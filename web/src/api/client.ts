@@ -12,6 +12,9 @@ import type {
   GlobalSettings,
   GlobalSettingsUpdate,
   InjectRemoteChangeRequest,
+  PanelAuthStatus,
+  RelocateAccountRequest,
+  RelocateAccountResponse,
   SelectiveSyncRequest,
   TreeResponse,
   TreeSection,
@@ -69,6 +72,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getPanelStatus: () => request<PanelAuthStatus>('/api/v1/auth/panel-status'),
+
+  panelLogin: (password: string) =>
+    request<{ ok: boolean; authenticated: boolean }>('/api/v1/auth/panel-login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+
+  panelLogout: () =>
+    request<{ ok: boolean }>('/api/v1/auth/panel-logout', {
+      method: 'POST',
+    }),
+
   getStatus: () => request<DaemonStatus>('/api/v1/status'),
 
   getSettings: () => request<GlobalSettings>('/api/v1/settings'),
@@ -87,6 +103,15 @@ export const api = {
 
   getAuthSession: (sessionId: string) =>
     request<AuthSessionResponse>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`),
+
+  completeAuthSession: (sessionId: string, callbackUrl: string) =>
+    request<AuthSessionResponse>(
+      `/api/v1/auth/sessions/${encodeURIComponent(sessionId)}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ callbackUrl }),
+      },
+    ),
 
   listAccounts: () => request<{ accounts: Account[] }>('/api/v1/accounts'),
 
@@ -125,6 +150,15 @@ export const api = {
     request<{ deleted: boolean; accountId: string }>(
       `/api/v1/accounts/${encodeURIComponent(accountId)}?deleteLocalFiles=${deleteLocalFiles}`,
       { method: 'DELETE' },
+    ),
+
+  relocateAccount: (accountId: string, payload: RelocateAccountRequest) =>
+    request<RelocateAccountResponse>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/relocate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
     ),
 
   getTree: (accountId: string, section: TreeSection, parentId = 'root') =>

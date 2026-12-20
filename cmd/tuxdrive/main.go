@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -80,10 +84,10 @@ func printUsage() {
 Uso:
   tuxdrive daemon [--listen 127.0.0.1:8384] [--sim-listen 127.0.0.1:8385] [--no-simulator] [--web-dir DIR]
   tuxdrive status
-  tuxdrive accounts <list|add-simulator|add-google|pause|resume|remove|approve-deletions> [opções]
+  tuxdrive accounts <list|add-simulator|add-google|pause|resume|remove|approve-deletions|set-path> [opções]
   tuxdrive sync [accountId]
   tuxdrive conflicts <list|resolve|resolve-all> [opções]
-  tuxdrive config <show|set-oauth> [opções]
+  tuxdrive config <show|set-oauth|set-remote> [opções]
   tuxdrive file-info <caminho>
   tuxdrive share-link <caminho>
   tuxdrive open-web <caminho-ou-url>
@@ -111,6 +115,21 @@ func runDaemon(args []string) {
 	must(err)
 	defer st.Close()
 
+	listenExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "listen" {
+			listenExplicit = true
+		}
+	})
+	effectiveListen := *listenAddr
+	if !listenExplicit {
+		if envListen := strings.TrimSpace(os.Getenv("TUXDRIVE_LISTEN")); envListen != "" {
+			effectiveListen = envListen
+		} else if settings, _, err := st.GetSettings(); err == nil && settings.RemoteAccessEnabled && settings.ListenAddr != "" {
+			effectiveListen = settings.ListenAddr
+		}
+	}
+
 	var sim *drive.Simulator
 	if !*noSim {
 		sim = drive.NewSimulator()
@@ -129,8 +148,9 @@ func runDaemon(args []string) {
 	engine.Start(ctx)
 
 	srv := api.NewServer(engine, paths, *webDir)
+	srv.ActiveListenAddr = effectiveListen
 	httpSrv := &http.Server{
-		Addr:              *listenAddr,
+		Addr:              effectiveListen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -142,7 +162,7 @@ func runDaemon(args []string) {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	fmt.Printf("TuxDrive daemon v%s ouvindo em http://%s\n", config.Version, *listenAddr)
+	fmt.Printf("TuxDrive daemon v%s ouvindo em http://%s\n", config.Version, effectiveListen)
 	if sim != nil {
 		fmt.Printf("Simulador Local Drive v3 ativo em %s\n", sim.BaseURL())
 	}
@@ -187,7 +207,11 @@ func runAccounts(apiBase string, args []string) {
 		root := fs.String("root", "", "Diretório local raiz")
 		mode := fs.String("docs-mode", "shortcut", "shortcut|export_office|export_pdf|ignore")
 		openBrowser := fs.Bool("open-browser", true, "Abrir navegador automaticamente")
+		headless := fs.Bool("headless", false, "Modo servidor sem navegador local (cola URL de retorno)")
 		_ = fs.Parse(rest)
+		if *headless {
+			*openBrowser = false
+		}
 		body := mustReq(http.MethodPost, apiBase+"/api/v1/auth/start", map[string]any{
 			"provider":       "google",
 			"localRootPath":  config.ExpandPath(*root),
@@ -195,6 +219,26 @@ func runAccounts(apiBase string, args []string) {
 			"openBrowser":    *openBrowser,
 		})
 		fmt.Println(string(body))
+		if *headless || !*openBrowser {
+			var startRes struct {
+				SessionID string `json:"sessionId"`
+				AuthURL   string `json:"authUrl"`
+			}
+			if json.Unmarshal(body, &startRes) == nil && startRes.SessionID != "" && startRes.AuthURL != "" {
+				fmt.Println("\n1. Abra esta URL no navegador do seu computador:")
+				fmt.Println(startRes.AuthURL)
+				fmt.Print("\n2. Após autorizar, cole aqui a URL http://127.0.0.1:... (ou código): ")
+				reader := bufio.NewReader(os.Stdin)
+				line, _ := reader.ReadString('\n')
+				line = strings.TrimSpace(line)
+				if line != "" {
+					compBody := mustReq(http.MethodPost, apiBase+"/api/v1/auth/sessions/"+startRes.SessionID+"/complete", map[string]string{
+						"callbackUrl": line,
+					})
+					fmt.Println(string(compBody))
+				}
+			}
+		}
 	case "pause":
 		if len(rest) < 1 {
 			fatalf("Informe o accountId")
@@ -223,6 +267,19 @@ func runAccounts(apiBase string, args []string) {
 		}
 		u := fmt.Sprintf("%s/api/v1/accounts/%s/approve-deletions", apiBase, fs.Arg(0))
 		fmt.Println(string(mustReq(http.MethodPost, u, map[string]string{"action": *action})))
+	case "set-path":
+		fs := flag.NewFlagSet("set-path", flag.ExitOnError)
+		newPath := fs.String("path", "", "Novo diretório local raiz")
+		mode := fs.String("mode", "move", "move|fresh")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 1 || strings.TrimSpace(*newPath) == "" {
+			fatalf("Uso: tuxdrive accounts set-path <accountId> --path <novo-caminho> [--mode move|fresh]")
+		}
+		u := fmt.Sprintf("%s/api/v1/accounts/%s/relocate", apiBase, fs.Arg(0))
+		fmt.Println(string(mustReq(http.MethodPost, u, map[string]string{
+			"localRootPath": config.ExpandPath(*newPath),
+			"mode":          *mode,
+		})))
 	default:
 		fatalf("Subcomando accounts desconhecido: %s", sub)
 	}
@@ -325,6 +382,80 @@ func runConfig(apiBase string, args []string) {
 			"oauthClientId":     clientID,
 			"oauthClientSecret": clientSecret,
 		})))
+		return
+	}
+	if args[0] == "set-remote" {
+		fs := flag.NewFlagSet("set-remote", flag.ExitOnError)
+		enable := fs.Bool("enable", false, "Ativar acesso remoto ao painel")
+		disable := fs.Bool("disable", false, "Desativar acesso remoto ao painel")
+		listen := fs.String("listen", "", "Endereço de escuta (ex.: 0.0.0.0:8384)")
+		password := fs.String("password", "", "Senha do painel remoto (mínimo 6 caracteres)")
+		allowedHosts := fs.String("allowed-hosts", "", "Lista de hosts permitidos separados por vírgula")
+		cfgDir := fs.String("config-dir", "", "Override do diretório de configuração")
+		dataDir := fs.String("data-dir", "", "Override do diretório de dados")
+		_ = fs.Parse(args[1:])
+
+		if *enable && *disable {
+			fatalf("Use --enable OU --disable, não ambos.")
+		}
+
+		paths, err := config.ResolvePaths(*cfgDir, *dataDir)
+		must(err)
+		vault, err := crypto.OpenVault(paths.MasterKeyPath)
+		must(err)
+		st, err := store.Open(paths.DBPath)
+		must(err)
+		defer st.Close()
+
+		cur, _, err := st.GetSettings()
+		must(err)
+
+		if *listen != "" {
+			if _, _, err := net.SplitHostPort(strings.TrimSpace(*listen)); err != nil {
+				fatalf("Endereço --listen inválido: %v", err)
+			}
+			must(st.SetSetting("listen_addr", strings.TrimSpace(*listen)))
+		}
+		if *allowedHosts != "" {
+			must(st.SetSetting("remote_allowed_hosts", strings.TrimSpace(*allowedHosts)))
+		}
+
+		generatedPass := ""
+		if strings.TrimSpace(*password) != "" {
+			pw := strings.TrimSpace(*password)
+			if len(pw) < 6 {
+				fatalf("A senha remota deve ter pelo menos 6 caracteres.")
+			}
+			enc, err := vault.Encrypt([]byte(pw))
+			must(err)
+			must(st.SetSetting("remote_password_enc", enc))
+		} else if *enable && !cur.HasRemotePassword {
+			buf := make([]byte, 12)
+			_, err := rand.Read(buf)
+			must(err)
+			generatedPass = base64.RawURLEncoding.EncodeToString(buf)
+			enc, err := vault.Encrypt([]byte(generatedPass))
+			must(err)
+			must(st.SetSetting("remote_password_enc", enc))
+		}
+
+		if *enable {
+			if *listen == "" && cur.ListenAddr == config.DefaultListenAddr {
+				must(st.SetSetting("listen_addr", "0.0.0.0:8384"))
+			}
+			must(st.SetSetting("remote_access_enabled", "true"))
+		} else if *disable {
+			must(st.SetSetting("remote_access_enabled", "false"))
+		}
+
+		updated, _, err := st.GetSettings()
+		must(err)
+		fmt.Printf("Acesso remoto: %v | ListenAddr: %s | Senha configurada: %v\n",
+			updated.RemoteAccessEnabled, updated.ListenAddr, updated.HasRemotePassword)
+		if generatedPass != "" {
+			fmt.Printf("Senha gerada automaticamente: %s\n", generatedPass)
+		}
+		fmt.Println("Para aplicar alterações de porta/interface, reinicie o serviço: systemctl --user restart tuxdrive.service")
 		return
 	}
 	fatalf("Subcomando config desconhecido: %s", args[0])
@@ -456,6 +587,9 @@ func mustReq(method, endpoint string, payload any) []byte {
 	must(err)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if apiPass := strings.TrimSpace(os.Getenv("TUXDRIVE_API_PASSWORD")); apiPass != "" {
+		req.Header.Set("Authorization", "Bearer "+apiPass)
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)

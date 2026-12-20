@@ -80,6 +80,8 @@ export function OnboardingModal({
   // OAuth flow state
   const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
   const [authUrl, setAuthUrl] = useState('');
+  const [callbackInput, setCallbackInput] = useState('');
+  const [completingCallback, setCompletingCallback] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -94,6 +96,8 @@ export function OnboardingModal({
     if (!open) {
       setPendingSessionId(null);
       setAuthUrl('');
+      setCallbackInput('');
+      setCompletingCallback(false);
       setError('');
       setImportFeedback('');
       setLoading(false);
@@ -268,6 +272,33 @@ export function OnboardingModal({
     await navigator.clipboard.writeText(authUrl);
     setCopiedUrl(true);
     window.setTimeout(() => setCopiedUrl(false), 2000);
+  };
+
+  const handleCompleteRemoteCallback = async () => {
+    if (!pendingSessionId) return;
+    if (!callbackInput.trim()) {
+      setError('Cole o endereço completo http://127.0.0.1:.../oauth/callback?code=... para concluir.');
+      return;
+    }
+    setCompletingCallback(true);
+    setError('');
+    try {
+      const res = await api.completeAuthSession(pendingSessionId, callbackInput.trim());
+      if (res.status === 'completed' && res.account) {
+        setPendingSessionId(null);
+        setLoading(false);
+        await onConnected(res.account);
+        onClose();
+      } else if (res.status === 'failed') {
+        setPendingSessionId(null);
+        setLoading(false);
+        setError(res.error || 'Falha na autorização com o Google.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível concluir a autenticação remota.');
+    } finally {
+      setCompletingCallback(false);
+    }
   };
 
   const needsClientIdSetup = provider === 'google' && !oauthConfigured && !settings?.oauthClientId;
@@ -543,11 +574,39 @@ export function OnboardingModal({
                 href={authUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                Abrir
+                Abrir página de login do Google
               </a>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-blue-200 bg-white p-3.5 dark:border-blue-800 dark:bg-slate-900">
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                Acessando o TuxDrive em um servidor remoto?
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Depois de marcar a permissão do Google Drive e clicar em Continuar, se o seu navegador mostrar &quot;Não é possível acessar 127.0.0.1&quot;, copie o endereço completo <code>http://127.0.0.1:...</code> da barra de endereços e cole abaixo:
+              </p>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={callbackInput}
+                  onChange={(e) => setCallbackInput(e.target.value)}
+                  aria-label="URL de retorno do Google OAuth2"
+                  placeholder="http://127.0.0.1:.../oauth/callback?code=..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={completingCallback}
+                  onClick={() => void handleCompleteRemoteCallback()}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {completingCallback && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Concluir Conexão
+                </button>
+              </div>
             </div>
           </div>
         )}

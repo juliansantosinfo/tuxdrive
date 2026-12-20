@@ -1,12 +1,12 @@
 import { useEffect, useRef } from 'react';
 import type { SseEventData } from '../types/api';
 
-export function useEventStream(onEvent: (event: SseEventData) => void): void {
+export function useEventStream(onEvent: (event: SseEventData) => void, enabled = true): void {
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
 
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
+    if (!enabled || typeof EventSource === 'undefined') return;
 
     const es = new EventSource('/api/v1/events');
 
@@ -29,5 +29,5 @@ export function useEventStream(onEvent: (event: SseEventData) => void): void {
       es.removeEventListener('sync_update', handleMessage as EventListener);
       es.close();
     };
-  }, []);
+  }, [enabled]);
 }

@@ -69,6 +69,10 @@ func (s *Store) ensureDefaultSettings() error {
 		"desktop_notifications":    "true",
 		"bandwidth_limit_kbps":     "0",
 		"global_ignore_patterns":   DefaultGlobalIgnore,
+		"remote_access_enabled":    "false",
+		"listen_addr":              "127.0.0.1:8384",
+		"remote_allowed_hosts":     "",
+		"remote_password_enc":      "",
 	}
 	for k, v := range defaults {
 		if _, err := s.db.Exec(
@@ -118,6 +122,11 @@ func (s *Store) GetSettings() (AppSettings, string, error) {
 		return AppSettings{}, "", err
 	}
 
+	listenAddr := strings.TrimSpace(m["listen_addr"])
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8384"
+	}
+
 	settings := AppSettings{
 		OAuthClientID:          m["oauth_client_id"],
 		HasOAuthClientSecret:   strings.TrimSpace(m["oauth_client_secret_enc"]) != "",
@@ -127,8 +136,16 @@ func (s *Store) GetSettings() (AppSettings, string, error) {
 		DesktopNotifications:   m["desktop_notifications"] != "false",
 		BandwidthLimitKbps:     parseIntDefault(m["bandwidth_limit_kbps"], 0),
 		GlobalIgnorePatterns:   m["global_ignore_patterns"],
+		RemoteAccessEnabled:    strings.TrimSpace(m["remote_access_enabled"]) == "true",
+		ListenAddr:             listenAddr,
+		RemoteAllowedHosts:     m["remote_allowed_hosts"],
+		HasRemotePassword:      strings.TrimSpace(m["remote_password_enc"]) != "",
 	}
 	return settings, m["oauth_client_secret_enc"], nil
+}
+
+func (s *Store) GetRemotePasswordEnc() (string, error) {
+	return s.GetSetting("remote_password_enc")
 }
 
 func parseIntDefault(raw string, def int) int {
@@ -277,6 +294,34 @@ func (s *Store) UpdateAccountSyncMeta(id, startPageToken string, quotaUsed, quot
 func (s *Store) DeleteAccount(id string) error {
 	_, err := s.db.Exec(`DELETE FROM accounts WHERE id = ?`, id)
 	return err
+}
+
+func (s *Store) UpdateAccountLocalRootPath(id, newLocalRootPath string) error {
+	_, err := s.db.Exec(`
+		UPDATE accounts SET local_root_path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+		WHERE id = ?`,
+		newLocalRootPath, id,
+	)
+	return err
+}
+
+func (s *Store) ResetAccountBaselineForFreshRelocate(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM sync_items WHERE account_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM conflicts WHERE account_id = ? AND status = 'open'`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET start_page_token = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Selective Sync Rules

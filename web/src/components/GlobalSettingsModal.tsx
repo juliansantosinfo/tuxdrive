@@ -10,6 +10,7 @@ interface GlobalSettingsModalProps {
   open: boolean;
   onClose: () => void;
   settings: GlobalSettings | null;
+  restartRequired?: boolean;
   onSaved: (settings: GlobalSettings) => void;
 }
 
@@ -17,6 +18,7 @@ export function GlobalSettingsModal({
   open,
   onClose,
   settings,
+  restartRequired = false,
   onSaved,
 }: GlobalSettingsModalProps) {
   const [oauthClientId, setOauthClientId] = useState('');
@@ -27,6 +29,10 @@ export function GlobalSettingsModal({
   const [massDeleteThreshold, setMassDeleteThreshold] = useState(25);
   const [desktopNotifications, setDesktopNotifications] = useState(true);
   const [globalIgnorePatterns, setGlobalIgnorePatterns] = useState('');
+  const [remoteAccessEnabled, setRemoteAccessEnabled] = useState(false);
+  const [listenAddr, setListenAddr] = useState('127.0.0.1:8384');
+  const [remotePassword, setRemotePassword] = useState('');
+  const [remoteAllowedHosts, setRemoteAllowedHosts] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [importFeedback, setImportFeedback] = useState('');
@@ -42,6 +48,10 @@ export function GlobalSettingsModal({
     setMassDeleteThreshold(settings.massDeleteThreshold);
     setDesktopNotifications(settings.desktopNotifications);
     setGlobalIgnorePatterns(settings.globalIgnorePatterns);
+    setRemoteAccessEnabled(Boolean(settings.remoteAccessEnabled));
+    setListenAddr(settings.listenAddr || '127.0.0.1:8384');
+    setRemotePassword('');
+    setRemoteAllowedHosts(settings.remoteAllowedHosts || '');
     setError('');
     setImportFeedback('');
   }, [open, settings]);
@@ -65,8 +75,17 @@ export function GlobalSettingsModal({
   };
 
   const handleSave = async () => {
-    setSaving(true);
     setError('');
+    if (remoteAccessEnabled && !remotePassword.trim() && !settings?.hasRemotePassword) {
+      setError('Defina uma senha de pelo menos 6 caracteres para habilitar o acesso remoto.');
+      return;
+    }
+    if (remotePassword.trim() && remotePassword.trim().length < 6) {
+      setError('A senha de acesso remoto deve ter no mínimo 6 caracteres.');
+      return;
+    }
+
+    setSaving(true);
     try {
       const updated = await api.updateSettings({
         oauthClientId: oauthClientId.trim(),
@@ -77,6 +96,10 @@ export function GlobalSettingsModal({
         massDeleteThreshold: Math.max(1, Number(massDeleteThreshold) || 25),
         desktopNotifications,
         globalIgnorePatterns,
+        remoteAccessEnabled,
+        listenAddr: listenAddr.trim() || '127.0.0.1:8384',
+        remoteAllowedHosts: remoteAllowedHosts.trim(),
+        ...(remotePassword.trim() ? { remotePassword: remotePassword.trim() } : {}),
       });
       onSaved(updated);
       onClose();
@@ -229,6 +252,106 @@ export function GlobalSettingsModal({
               className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
             >
               {importFeedback}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/40">
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Acesso Remoto ao Painel (Servidor / Rede)
+          </div>
+
+          <label className="flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={remoteAccessEnabled}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setRemoteAccessEnabled(checked);
+                if (checked && listenAddr.trim() === '127.0.0.1:8384') {
+                  setListenAddr('0.0.0.0:8384');
+                }
+              }}
+            />
+            Habilitar acesso remoto pela rede
+          </label>
+
+          <div>
+            <label htmlFor="gs-listen-addr" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Endereço de escuta (listenAddr)
+            </label>
+            <input
+              id="gs-listen-addr"
+              type="text"
+              value={listenAddr}
+              onChange={(e) => setListenAddr(e.target.value)}
+              placeholder="127.0.0.1:8384"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <div className="mt-1.5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setListenAddr('127.0.0.1:8384')}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Somente Local (127.0.0.1:8384)
+              </button>
+              <button
+                type="button"
+                onClick={() => setListenAddr('0.0.0.0:8384')}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Servidor / Rede (0.0.0.0:8384)
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="gs-remote-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Senha de acesso ao painel
+              </label>
+              {settings?.hasRemotePassword && (
+                <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">
+                  Senha configurada ✓
+                </span>
+              )}
+            </div>
+            <input
+              id="gs-remote-password"
+              type="password"
+              value={remotePassword}
+              onChange={(e) => setRemotePassword(e.target.value)}
+              placeholder={
+                settings?.hasRemotePassword
+                  ? '•••••••• (mantém senha atual)'
+                  : 'Mínimo de 6 caracteres'
+              }
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="gs-allowed-hosts" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Hosts/Domínios permitidos (opcional)
+            </label>
+            <input
+              id="gs-allowed-hosts"
+              type="text"
+              value={remoteAllowedHosts}
+              onChange={(e) => setRemoteAllowedHosts(e.target.value)}
+              placeholder="Opcional: 192.168.1.50, drive.seudominio.com"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          {(restartRequired || (settings?.listenAddr && listenAddr.trim() !== settings.listenAddr)) && (
+            <div
+              role="note"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100"
+            >
+              Para aplicar um novo endereço de rede, reinicie o serviço no servidor:{' '}
+              <code>systemctl --user restart tuxdrive.service</code>
             </div>
           )}
         </div>

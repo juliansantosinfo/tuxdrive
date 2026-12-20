@@ -293,3 +293,225 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 		t.Fatalf("ExpandPath mismatch: got %s", got)
 	}
 }
+
+func TestRemotePanelAuthAndSettings(t *testing.T) {
+	h, _ := setupTestServer(t)
+
+	// 1. Remote access blocked by default (403 FORBIDDEN_HOST)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "FORBIDDEN_HOST") {
+		t.Fatalf("expected 403 FORBIDDEN_HOST, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Also blocked when X-Forwarded-For is present even with localhost Host
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "127.0.0.1:8384"
+	req.Header.Set("X-Forwarded-For", "203.0.113.5")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-Forwarded-For present with remote disabled, got %d", rec.Code)
+	}
+
+	// 2. Enabling remoteAccessEnabled without password must fail with 400 REMOTE_PASSWORD_REQUIRED
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:8384"}`))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "REMOTE_PASSWORD_REQUIRED") {
+		t.Fatalf("expected 400 REMOTE_PASSWORD_REQUIRED, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Enable remote access with password
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"remoteAccessEnabled":true,"listenAddr":"0.0.0.0:8384","remotePassword":"MinhaSenhaForte123"}`))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"hasRemotePassword":true`) {
+		t.Fatalf("expected 200 with hasRemotePassword:true, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Direct loopback still works without password
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected direct loopback 200 without auth, got %d", rec.Code)
+	}
+
+	// 5. Remote access requires auth -> panel-status shows authRequired:true, /status returns 401 PANEL_AUTH_REQUIRED
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/panel-status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"authRequired":true`) {
+		t.Fatalf("expected panel-status 200 authRequired:true, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "PANEL_AUTH_REQUIRED") {
+		t.Fatalf("expected 401 PANEL_AUTH_REQUIRED, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Login via panel-login sets tuxdrive_session cookie
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/panel-login", strings.NewReader(`{"password":"MinhaSenhaForte123"}`))
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("panel-login expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != "tuxdrive_session" {
+		t.Fatalf("expected tuxdrive_session cookie, got %+v", cookies)
+	}
+	sessionCookie := cookies[0]
+
+	// Access with cookie succeeds
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with session cookie, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Access with Authorization: Bearer succeeds
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	req.Header.Set("Authorization", "Bearer MinhaSenhaForte123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with Bearer password, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Logout invalidates cookie
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/panel-logout", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("panel-logout expected 200, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "192.168.1.50:8384"
+	req.RemoteAddr = "192.168.1.100:55123"
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", rec.Code)
+	}
+}
+
+func TestManualOAuthSessionComplete(t *testing.T) {
+	tmp := t.TempDir()
+	paths, err := config.ResolvePaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, _ := crypto.OpenVault(paths.MasterKeyPath)
+	st, _ := store.Open(paths.DBPath)
+	defer st.Close()
+
+	oauthMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.manual",
+				"refresh_token": "1//manual",
+				"token_type":    "Bearer",
+				"scope":         "https://www.googleapis.com/auth/drive openid email profile",
+				"expires_in":    3600,
+			})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email": "headless@gmail.com",
+				"name":  "Headless User",
+			})
+		}
+	}))
+	defer oauthMock.Close()
+
+	eng := syncer.NewEngine(st, vault, nil)
+	srv := NewServer(eng, paths, "")
+	srv.OAuthTokenURL = oauthMock.URL + "/token"
+	srv.OAuthUserInfoURL = oauthMock.URL + "/userinfo"
+	h := srv.Handler()
+
+	startBody, _ := json.Marshal(map[string]any{
+		"provider":          "google",
+		"oauthClientId":     "cid-headless",
+		"oauthClientSecret": "GOCSPX-headless",
+		"localRootPath":     filepath.Join(tmp, "headless-drive"),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
+	req.Host = "127.0.0.1:8384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startResp struct {
+		SessionID   string `json:"sessionId"`
+		AuthURL     string `json:"authUrl"`
+		CallbackURL string `json:"callbackUrl"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	au, _ := url.Parse(startResp.AuthURL)
+	state := au.Query().Get("state")
+
+	// 1. Invalid state rejected
+	badStatePayload, _ := json.Marshal(map[string]string{
+		"callbackUrl": startResp.CallbackURL + "?code=abc&state=wrongstate",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(badStatePayload))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_OAUTH_STATE") {
+		t.Fatalf("expected INVALID_OAUTH_STATE, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Missing drive scope in callback URL rejected
+	noScopePayload, _ := json.Marshal(map[string]string{
+		"callbackUrl": startResp.CallbackURL + "?code=abc&state=" + url.QueryEscape(state) + "&scope=openid+email",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(noScopePayload))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MISSING_DRIVE_SCOPE") {
+		t.Fatalf("expected MISSING_DRIVE_SCOPE, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Valid callback URL completes session and creates account
+	goodPayload, _ := json.Marshal(map[string]string{
+		"callbackUrl": startResp.CallbackURL + "?code=goodcode&state=" + url.QueryEscape(state) + "&scope=https://www.googleapis.com/auth/drive+openid",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sessions/"+startResp.SessionID+"/complete", bytes.NewReader(goodPayload))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "headless@gmail.com") {
+		t.Fatalf("expected 200 completed session with headless@gmail.com, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

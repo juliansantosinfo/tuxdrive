@@ -9,7 +9,7 @@ import {
   RefreshCw,
   Settings,
 } from 'lucide-react';
-import { api } from './api/client';
+import { api, ApiError } from './api/client';
 import { AccountSettingsTab } from './components/AccountSettingsTab';
 import { ActivityTab } from './components/ActivityTab';
 import { ConflictsTab } from './components/ConflictsTab';
@@ -17,6 +17,7 @@ import { GlobalSettingsModal } from './components/GlobalSettingsModal';
 import { Header } from './components/Header';
 import { MassDeleteBanner } from './components/MassDeleteBanner';
 import { OnboardingModal } from './components/OnboardingModal';
+import { PanelLoginScreen } from './components/PanelLoginScreen';
 import { SelectiveSyncTab } from './components/SelectiveSyncTab';
 import { Sidebar } from './components/Sidebar';
 import { useEventStream } from './hooks/useEventStream';
@@ -26,6 +27,7 @@ import type {
   ActivityItem,
   DaemonStatus,
   GlobalSettings,
+  PanelAuthStatus,
   SseEventData,
 } from './types/api';
 
@@ -33,6 +35,14 @@ type AccountTab = 'overview' | 'conflicts' | 'activity' | 'settings';
 
 export function App() {
   const [status, setStatus] = useState<DaemonStatus | null>(null);
+  const [panelStatus, setPanelStatus] = useState<PanelAuthStatus>({
+    authRequired: false,
+    authenticated: true,
+    remoteAccessEnabled: false,
+    listenAddr: '127.0.0.1:8384',
+    activeListenAddr: '127.0.0.1:8384',
+    restartRequired: false,
+  });
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
@@ -58,27 +68,60 @@ export function App() {
   }, []);
 
   const refreshCore = useCallback(async () => {
-    const [st, accRes, setRes] = await Promise.all([
-      api.getStatus(),
-      api.listAccounts(),
-      api.getSettings(),
-    ]);
-    setStatus(st);
-    const list = accRes.accounts ?? [];
-    setAccounts(list);
-    setSettings(setRes);
-    setSelectedAccountId((prev) => {
-      if (prev && list.some((a) => a.id === prev)) return prev;
-      return list[0]?.id ?? '';
-    });
+    try {
+      const [st, accRes, setRes] = await Promise.all([
+        api.getStatus(),
+        api.listAccounts(),
+        api.getSettings(),
+      ]);
+      setStatus(st);
+      const list = accRes.accounts ?? [];
+      setAccounts(list);
+      setSettings(setRes);
+      setSelectedAccountId((prev) => {
+        if (prev && list.some((a) => a.id === prev)) return prev;
+        return list[0]?.id ?? '';
+      });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'PANEL_AUTH_REQUIRED')) {
+        setPanelStatus((prev) => ({ ...prev, authRequired: true, authenticated: false }));
+      }
+      throw err;
+    }
   }, []);
 
   const loadInitial = useCallback(async () => {
     setInitialLoading(true);
     setLoadError('');
     try {
+      let currentPanel: PanelAuthStatus = {
+        authRequired: false,
+        authenticated: true,
+        remoteAccessEnabled: false,
+        listenAddr: '127.0.0.1:8384',
+        activeListenAddr: '127.0.0.1:8384',
+        restartRequired: false,
+      };
+      try {
+        currentPanel = await api.getPanelStatus();
+      } catch (err) {
+        // Fallback for older backends/mocks without panel-status route (404)
+        if (!(err instanceof ApiError && err.status === 404)) {
+          throw err;
+        }
+      }
+      setPanelStatus(currentPanel);
+
+      if (currentPanel.authRequired && !currentPanel.authenticated) {
+        return;
+      }
+
       await refreshCore();
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'PANEL_AUTH_REQUIRED')) {
+        setPanelStatus((prev) => ({ ...prev, authRequired: true, authenticated: false }));
+        return;
+      }
       setLoadError(
         err instanceof Error
           ? err.message
@@ -135,7 +178,9 @@ export function App() {
     [refreshCore],
   );
 
-  useEventStream(handleSseEvent);
+  const isPanelLocked = panelStatus.authRequired && !panelStatus.authenticated;
+
+  useEventStream(handleSseEvent, !isPanelLocked && !initialLoading);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null,
@@ -241,6 +286,26 @@ export function App() {
     void refreshCore();
   };
 
+  const handleLogout = async () => {
+    try {
+      await api.panelLogout();
+    } catch {
+      // Proceed to lock UI locally
+    }
+    setPanelStatus((prev) => ({ ...prev, authRequired: true, authenticated: false }));
+  };
+
+  if (isPanelLocked && !initialLoading) {
+    return (
+      <PanelLoginScreen
+        onUnlocked={async () => {
+          setPanelStatus((prev) => ({ ...prev, authenticated: true }));
+          await loadInitial();
+        }}
+      />
+    );
+  }
+
   const openConflictsCount = activeAccount?.openConflictsCount ?? 0;
   const needsReauth =
     activeAccount?.status === 'needs_reauth' ||
@@ -258,6 +323,8 @@ export function App() {
         onOpenConflicts={() => setActiveTab('conflicts')}
         onSimulateEvent={handleSimulateEvent}
         busyAction={busyAction}
+        showLogout={panelStatus.authRequired && panelStatus.authenticated}
+        onLogout={() => void handleLogout()}
       />
 
       {toastMessage && (
@@ -541,6 +608,7 @@ export function App() {
         open={globalSettingsOpen}
         onClose={() => setGlobalSettingsOpen(false)}
         settings={settings}
+        restartRequired={panelStatus.restartRequired}
         onSaved={(updated) => {
           setSettings(updated);
           setStatus((prev) =>
@@ -551,6 +619,10 @@ export function App() {
                 }
               : prev,
           );
+          void api
+            .getPanelStatus()
+            .then((p) => setPanelStatus(p))
+            .catch(() => {});
           showToast('Configurações globais salvas.');
         }}
       />

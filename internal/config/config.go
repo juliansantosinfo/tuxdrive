@@ -7,10 +7,10 @@ import (
 )
 
 const (
-	Version            = "1.0.2"
+	Version            = "1.1.0"
 	DefaultListenAddr  = "127.0.0.1:8384"
 	DefaultSimAddr     = "127.0.0.1:8385"
-	DefaultUserAgent   = "TuxDrive/1.0.2 (Linux)"
+	DefaultUserAgent   = "TuxDrive/1.1.0 (Linux)"
 )
 
 // ExpandPath expands leading "~" or "~/" to the user's home directory and cleans the path.

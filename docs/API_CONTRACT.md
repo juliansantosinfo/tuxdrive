@@ -38,14 +38,18 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 
 ---
 
-## 2. Configurações Globais, OAuth BYO Client ID e `.driveignore`
+## 2. Configurações Globais, OAuth BYO Client ID, Acesso Remoto e `.driveignore`
 
 ### `GET /api/v1/settings`
 **Response `200 OK`:**
 ```json
 {
   "oauthClientId": "123456-abc.apps.googleusercontent.com",
-  "hasOauthClientSecret": false,
+  "hasOauthClientSecret": true,
+  "remoteAccessEnabled": false,
+  "listenAddr": "127.0.0.1:8384",
+  "remoteAllowedHosts": "",
+  "hasRemotePassword": false,
   "syncIntervalSeconds": 30,
   "maxConcurrentTransfers": 4,
   "massDeleteThreshold": 25,
@@ -54,7 +58,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
   "globalIgnorePatterns": ".tuxdrive/**\n*.swp\n*~\n.DS_Store\nThumbs.db"
 }
 ```
-*(Nota de segurança: `oauthClientSecret` nunca é retornado em leitura, apenas o booleano `hasOauthClientSecret`.)*
+*(Nota de segurança: `oauthClientSecret` e `remotePassword` nunca são retornados em leitura, apenas os booleanos `hasOauthClientSecret` e `hasRemotePassword`.)*
 
 ### `PUT /api/v1/settings`
 Atualiza parcialmente ou integralmente as configurações globais.
@@ -63,6 +67,10 @@ Atualiza parcialmente ou integralmente as configurações globais.
 {
   "oauthClientId": "123456-abc.apps.googleusercontent.com",
   "oauthClientSecret": "",
+  "remoteAccessEnabled": true,
+  "listenAddr": "0.0.0.0:8384",
+  "remoteAllowedHosts": "",
+  "remotePassword": "minha-senha-segura",
   "syncIntervalSeconds": 30,
   "maxConcurrentTransfers": 4,
   "massDeleteThreshold": 25,
@@ -71,7 +79,32 @@ Atualiza parcialmente ou integralmente as configurações globais.
   "globalIgnorePatterns": ".tuxdrive/**\nnode_modules/**\n.git/**"
 }
 ```
+- Se `remoteAccessEnabled: true` for enviado sem senha previamente salva (`hasRemotePassword == false`) e sem `remotePassword` (mínimo 6 caracteres), retorna `400 REMOTE_PASSWORD_REQUIRED`.
+- Se `listenAddr` for informado, deve ser um par `host:porta` válido (`400 INVALID_LISTEN_ADDR` caso inválido).
 **Response `200 OK`:** retorna o mesmo objeto de `GET /api/v1/settings`.
+
+### `GET /api/v1/auth/panel-status` (Público)
+Retorna se a conexão atual exige autenticação por senha (acesso remoto/proxy reverso) e se a sessão atual já está autenticada.
+**Response `200 OK`:**
+```json
+{
+  "authRequired": true,
+  "authenticated": false,
+  "remoteAccessEnabled": true,
+  "listenAddr": "0.0.0.0:8384",
+  "activeListenAddr": "0.0.0.0:8384",
+  "restartRequired": false
+}
+```
+
+### `POST /api/v1/auth/panel-login` (Público)
+Autentica o navegador no painel remoto emitindo cookie `tuxdrive_session` (`HttpOnly`, `SameSite=Lax`, 7 dias).
+**Request Body:** `{"password": "minha-senha-segura"}`  
+**Response `200 OK`:** `{"ok": true, "authenticated": true}` (ou `401 INVALID_PANEL_PASSWORD` / `429 TOO_MANY_ATTEMPTS`).
+
+### `POST /api/v1/auth/panel-logout` (Público)
+Encerra a sessão atual do painel remoto e limpa o cookie `tuxdrive_session`.  
+**Response `200 OK`:** `{"ok": true}`
 
 ---
 
@@ -154,6 +187,17 @@ Consulta progresso de uma sessão OAuth2 PKCE iniciada no navegador.
 ```
 - `status`: `"pending_browser" | "completed" | "failed"`
 
+### `POST /api/v1/auth/sessions/{sessionId}/complete`
+Conclui manualmente uma sessão OAuth2 PKCE quando o TuxDrive roda em servidor remoto/headless (onde o navegador do usuário redireciona para `http://127.0.0.1:<porta>/oauth/callback?code=...&state=...` na máquina cliente).
+**Request Body:**
+```json
+{
+  "callbackUrl": "http://127.0.0.1:43125/oauth/callback?state=xyz&code=4/0A...&scope=https://www.googleapis.com/auth/drive"
+}
+```
+*(Aceita tanto a URL completa colada da barra de endereços quanto apenas o parâmetro `code`.)*  
+**Response `200 OK`:** mesmo formato de `GET /api/v1/auth/sessions/{sessionId}` com `status: "completed"` e `account` preenchido (ou `400 INVALID_OAUTH_STATE` / `400 MISSING_DRIVE_SCOPE` / `400 OAUTH_COMPLETE_FAILED`).
+
 ---
 
 ## 4. Gerenciamento de Contas (Multi-Account)
@@ -226,6 +270,30 @@ Usado quando o **Mass-Delete Circuit Breaker** pausou a conta (`status: "mass_de
 ```
 - `action`: `"approve_remote_trash"` (envia os itens deletados localmente para a Lixeira do Drive e retoma sync) | `"restore_from_remote"` (baixa novamente da nuvem os arquivos apagados localmente e retoma sync).  
 **Response `200 OK`:** objeto `account` atualizado.
+
+### `POST /api/v1/accounts/{accountId}/relocate`
+Altera com segurança o diretório local raiz onde os arquivos da conta são salvos.
+**Request Body:**
+```json
+{
+  "newLocalRootPath": "~/Dados/GoogleDrive-Pessoal",
+  "mode": "move"
+}
+```
+- `newLocalRootPath`: expande `~/` no backend; validado contra caminhos de sistema proibidos, sobreposição com a pasta atual ou com outras contas (`409 PATH_CONFLICT`) e pasta destino já populada (`409 DESTINATION_NOT_EMPTY`).
+- `mode`: `"move"` (padrão: transfere os arquivos já sincronizados, `.driveignore` e `.tuxdrive/` da pasta antiga para a nova preservando a baseline `sync_items` sem re-download, inclusive entre partições/discos diferentes) | `"fresh"` (mantém a pasta antiga intacta no disco, limpa a baseline local `sync_items` para não acionar exclusão remota, cria a nova estrutura e inicia download limpo da nuvem).
+**Response `200 OK`:**
+```json
+{
+  "account": {
+    "id": "acc_01",
+    "localRootPath": "/home/julian/Dados/GoogleDrive-Pessoal"
+  },
+  "previousPath": "/home/julian/TuxDrive/julian",
+  "newPath": "/home/julian/Dados/GoogleDrive-Pessoal",
+  "mode": "move"
+}
+```
 
 ### `DELETE /api/v1/accounts/{accountId}?deleteLocalFiles=false`
 Desconecta a conta do TuxDrive e apaga seus tokens criptografados do banco (por padrão **preserva** os arquivos locais no disco, salvo `deleteLocalFiles=true`).  

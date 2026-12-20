@@ -17,6 +17,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/google/uuid"
 	"github.com/tuxdrive/tuxdrive/internal/auth"
+	"github.com/tuxdrive/tuxdrive/internal/config"
 	"github.com/tuxdrive/tuxdrive/internal/crypto"
 	"github.com/tuxdrive/tuxdrive/internal/desktop"
 	"github.com/tuxdrive/tuxdrive/internal/drive"
@@ -675,6 +676,240 @@ func (e *Engine) DisconnectAccount(accountID string, deleteLocalFiles bool) erro
 		Message:     "Conta desconectada",
 	})
 	return nil
+}
+
+// RelocateError carries a structured API error code for RelocateAccount.
+type RelocateError struct {
+	Code    string
+	Message string
+}
+
+func (e *RelocateError) Error() string {
+	return e.Message
+}
+
+var criticalSystemDirs = map[string]bool{
+	"/": true, "/home": true, "/root": true, "/etc": true, "/usr": true,
+	"/var": true, "/bin": true, "/sbin": true, "/lib": true, "/lib64": true,
+	"/opt": true, "/proc": true, "/sys": true, "/dev": true, "/run": true, "/tmp": true,
+}
+
+func pathsOverlap(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(ca+sep, cb+sep) || strings.HasPrefix(cb+sep, ca+sep)
+}
+
+// RelocateAccount safely changes an account's local_root_path using "move" or "fresh" mode.
+func (e *Engine) RelocateAccount(ctx context.Context, accountID, rawNewPath, mode string, forbiddenDirs ...string) (store.Account, string, error) {
+	if mode == "" {
+		mode = "move"
+	}
+	if mode != "move" && mode != "fresh" {
+		return store.Account{}, "", &RelocateError{Code: "INVALID_MODE", Message: "Modo inválido: use 'move' ou 'fresh'."}
+	}
+
+	newRoot := config.ExpandPath(rawNewPath)
+	if newRoot == "" || criticalSystemDirs[newRoot] {
+		return store.Account{}, "", &RelocateError{Code: "INVALID_PATH", Message: "Caminho inválido ou diretório crítico do sistema."}
+	}
+	for _, fd := range forbiddenDirs {
+		fdClean := config.ExpandPath(fd)
+		if fdClean != "" && pathsOverlap(newRoot, fdClean) {
+			return store.Account{}, "", &RelocateError{Code: "INVALID_PATH", Message: "O caminho não pode coincidir com o diretório de configuração/dados do TuxDrive."}
+		}
+	}
+
+	e.StopWatcher(accountID)
+	m := e.accountMutex(accountID)
+	m.Lock()
+	defer m.Unlock()
+
+	acc, err := e.Store.GetAccount(accountID)
+	if err != nil {
+		return store.Account{}, "", err
+	}
+	oldRoot := filepath.Clean(acc.LocalRootPath)
+
+	if newRoot == oldRoot {
+		if acc.Status == "active" {
+			e.StartWatcher(context.Background(), acc)
+		}
+		return store.Account{}, "", &RelocateError{Code: "SAME_PATH", Message: "A conta já utiliza este diretório local."}
+	}
+	if pathsOverlap(newRoot, oldRoot) {
+		if acc.Status == "active" {
+			e.StartWatcher(context.Background(), acc)
+		}
+		return store.Account{}, "", &RelocateError{Code: "INVALID_PATH", Message: "A nova pasta não pode ficar dentro da pasta atual nem conter a pasta atual."}
+	}
+
+	allAccs, err := e.Store.ListAccounts()
+	if err != nil {
+		return store.Account{}, "", err
+	}
+	for _, other := range allAccs {
+		if other.ID == acc.ID {
+			continue
+		}
+		if pathsOverlap(newRoot, other.LocalRootPath) {
+			if acc.Status == "active" {
+				e.StartWatcher(context.Background(), acc)
+			}
+			return store.Account{}, "", &RelocateError{Code: "PATH_CONFLICT", Message: "Este diretório conflita com a pasta local de outra conta conectada."}
+		}
+	}
+
+	if info, statErr := os.Stat(newRoot); statErr == nil {
+		if !info.IsDir() {
+			return store.Account{}, "", &RelocateError{Code: "INVALID_PATH", Message: "O destino existe e não é um diretório."}
+		}
+		entries, readErr := os.ReadDir(newRoot)
+		if readErr != nil {
+			return store.Account{}, "", readErr
+		}
+		if len(entries) > 0 {
+			if acc.Status == "active" {
+				e.StartWatcher(context.Background(), acc)
+			}
+			return store.Account{}, "", &RelocateError{Code: "DESTINATION_NOT_EMPTY", Message: "A nova pasta já existe e contém arquivos. Escolha um caminho novo ou uma pasta vazia."}
+		}
+	}
+
+	switch mode {
+	case "move":
+		if err := os.MkdirAll(filepath.Dir(newRoot), 0o755); err != nil {
+			return store.Account{}, "", err
+		}
+		removedOld := false
+		if _, err := os.Stat(oldRoot); err == nil {
+			_ = os.Remove(newRoot) // remove empty destination dir if present before Rename
+			if renErr := os.Rename(oldRoot, newRoot); renErr != nil {
+				if copyErr := copyDirPreserving(oldRoot, newRoot); copyErr != nil {
+					_ = os.RemoveAll(newRoot)
+					if acc.Status == "active" {
+						e.StartWatcher(context.Background(), acc)
+					}
+					return store.Account{}, "", fmt.Errorf("falha ao mover pasta local: %w", copyErr)
+				}
+				removedOld = false
+			} else {
+				removedOld = true
+			}
+		}
+		if err := e.Store.UpdateAccountLocalRootPath(acc.ID, newRoot); err != nil {
+			return store.Account{}, "", err
+		}
+		if !removedOld {
+			if _, err := os.Stat(oldRoot); err == nil {
+				_ = os.RemoveAll(oldRoot)
+			}
+		}
+		updated, err := e.Store.GetAccount(acc.ID)
+		if err != nil {
+			return store.Account{}, "", err
+		}
+		if err := e.EnsureAccountDirs(updated); err != nil {
+			return store.Account{}, "", err
+		}
+
+	case "fresh":
+		if err := os.MkdirAll(newRoot, 0o755); err != nil {
+			return store.Account{}, "", err
+		}
+		oldIgnore := filepath.Join(oldRoot, ".driveignore")
+		if b, err := os.ReadFile(oldIgnore); err == nil {
+			_ = os.WriteFile(filepath.Join(newRoot, ".driveignore"), b, 0o644)
+		}
+		if err := e.Store.ResetAccountBaselineForFreshRelocate(acc.ID); err != nil {
+			return store.Account{}, "", err
+		}
+		if err := e.Store.UpdateAccountLocalRootPath(acc.ID, newRoot); err != nil {
+			return store.Account{}, "", err
+		}
+		updated, err := e.Store.GetAccount(acc.ID)
+		if err != nil {
+			return store.Account{}, "", err
+		}
+		if err := e.EnsureAccountDirs(updated); err != nil {
+			return store.Account{}, "", err
+		}
+	}
+
+	updated, err := e.Store.GetAccount(acc.ID)
+	if err != nil {
+		return store.Account{}, "", err
+	}
+	e.logAndPublish(acc.ID, "account_resumed", "success", newRoot, fmt.Sprintf("Diretório local alterado de %s para %s (%s)", oldRoot, newRoot, mode), 0)
+	if updated.Status == "active" {
+		e.StartWatcher(context.Background(), updated)
+		if mode == "fresh" {
+			go func() {
+				_ = e.SyncAccount(context.Background(), updated.ID)
+			}()
+		}
+	}
+	e.Events.Publish(Event{
+		Type:        "account_updated",
+		AccountID:   updated.ID,
+		DaemonState: e.DaemonState(),
+		ItemPath:    newRoot,
+		Message:     "Diretório local atualizado",
+	})
+	return updated, oldRoot, nil
+}
+
+func copyDirPreserving(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		return copyFilePreserving(p, target, info.Mode().Perm(), info.ModTime())
+	})
+}
+
+func copyFilePreserving(src, dst string, mode os.FileMode, mtime time.Time) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chtimes(dst, mtime, mtime)
 }
 
 func (e *Engine) moveToLocalTrash(acc store.Account, relPath string) error {

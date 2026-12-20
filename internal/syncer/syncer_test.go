@@ -387,3 +387,81 @@ func TestInsufficientScopeTransitionsToNeedsReauth(t *testing.T) {
 		t.Fatalf("expected account status needs_reauth, got %s", updated.Status)
 	}
 }
+
+func TestRelocateAccountMoveFreshAndRejections(t *testing.T) {
+	ctx := context.Background()
+	eng, sim, tmp := setupTestEngine(t)
+
+	root1 := filepath.Join(tmp, "acc1_orig")
+	acc1 := addSimAccount(t, eng, sim, "acc_rel_1", "rel1@sim.local", root1, "shortcut")
+	root2 := filepath.Join(tmp, "acc2_other")
+	_ = addSimAccount(t, eng, sim, "acc_rel_2", "rel2@sim.local", root2, "shortcut")
+
+	if err := eng.SyncAccount(ctx, acc1.ID); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root1, ".driveignore"), []byte("*.custom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reject PATH_CONFLICT with another account
+	if _, _, err := eng.RelocateAccount(ctx, acc1.ID, root2, "move"); err == nil || !strings.Contains(err.Error(), "conflita") {
+		t.Fatalf("expected PATH_CONFLICT, got %v", err)
+	}
+
+	// 2. Reject DESTINATION_NOT_EMPTY
+	nonEmptyDir := filepath.Join(tmp, "non_empty")
+	_ = os.MkdirAll(nonEmptyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nonEmptyDir, "existing.txt"), []byte("data"), 0o644)
+	if _, _, err := eng.RelocateAccount(ctx, acc1.ID, nonEmptyDir, "move"); err == nil || !strings.Contains(err.Error(), "contém arquivos") {
+		t.Fatalf("expected DESTINATION_NOT_EMPTY, got %v", err)
+	}
+
+	// 3. Relocate mode "move": preserves synced files, .driveignore, and baseline without deleting remote
+	movedDir := filepath.Join(tmp, "acc1_moved")
+	updated, prev, err := eng.RelocateAccount(ctx, acc1.ID, movedDir, "move")
+	if err != nil {
+		t.Fatalf("RelocateAccount move failed: %v", err)
+	}
+	if prev != root1 || updated.LocalRootPath != movedDir {
+		t.Fatalf("unexpected paths: prev=%s new=%s", prev, updated.LocalRootPath)
+	}
+	if _, err := os.Stat(filepath.Join(movedDir, SectionMyDrive, "Projetos 2026", "README.md")); err != nil {
+		t.Fatalf("expected moved README.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(movedDir, ".driveignore")); err != nil {
+		t.Fatalf("expected moved .driveignore: %v", err)
+	}
+	if _, err := os.Stat(root1); !os.IsNotExist(err) {
+		t.Fatalf("expected old root to be removed after move")
+	}
+	if err := eng.SyncAccount(ctx, acc1.ID); err != nil {
+		t.Fatalf("sync after move: %v", err)
+	}
+	afterMoveAcc, _ := eng.Store.GetAccount(acc1.ID)
+	if afterMoveAcc.Status != "active" {
+		t.Fatalf("expected active after move sync, got %s", afterMoveAcc.Status)
+	}
+
+	// 4. Relocate mode "fresh": keeps old dir intact, resets baseline, downloads cleanly to new dir
+	freshDir := filepath.Join(tmp, "acc1_fresh")
+	updatedFresh, prevFresh, err := eng.RelocateAccount(ctx, acc1.ID, freshDir, "fresh")
+	if err != nil {
+		t.Fatalf("RelocateAccount fresh failed: %v", err)
+	}
+	if prevFresh != movedDir || updatedFresh.LocalRootPath != freshDir {
+		t.Fatalf("unexpected fresh paths: prev=%s new=%s", prevFresh, updatedFresh.LocalRootPath)
+	}
+	if _, err := os.Stat(filepath.Join(movedDir, SectionMyDrive, "Projetos 2026", "README.md")); err != nil {
+		t.Fatalf("expected old dir to remain intact in fresh mode: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(freshDir, ".driveignore")); err != nil {
+		t.Fatalf("expected .driveignore copied to fresh dir: %v", err)
+	}
+	if err := eng.SyncAccount(ctx, acc1.ID); err != nil {
+		t.Fatalf("sync after fresh relocate: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(freshDir, SectionMyDrive, "Projetos 2026", "README.md")); err != nil {
+		t.Fatalf("expected fresh download of README.md: %v", err)
+	}
+}

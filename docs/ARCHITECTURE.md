@@ -178,5 +178,15 @@ Para cada item rastreado:
 
 ### 6.3 Segurança Obrigatória
 - **Prevenção de Path Traversal:** sanitizar nomes remotos do Google Drive (`..`, `/`, bytes nulos); verificar sempre que o caminho resolvido permanece estritamente dentro de `account.local_root_path` via `filepath.Rel` / `filepath.Clean`.
-- **Proteção da API Local:** bind padrão exclusivo em `127.0.0.1:8384`; validar `Host` (`127.0.0.1` / `localhost`) e rejeitar `Origin` externo para impedir CSRF/DNS rebinding via sites abertos no navegador.
+- **Proteção da API Local e Remota:** bind padrão exclusivo em `127.0.0.1:8384`; validar `Host` (`127.0.0.1` / `localhost`) e rejeitar `Origin` externo para impedir CSRF/DNS rebinding via sites abertos no navegador. Quando o **Modo Servidor Remoto** é ativado explicitamente (`remoteAccessEnabled = true`), o acesso não-loopback exige obrigatoriamente senha cifrada no cofre AES-256-GCM (cookie `HttpOnly` `tuxdrive_session` ou `Authorization: Bearer`), validação `Same-Origin` contra CSRF, lista opcional de hosts permitidos (`remoteAllowedHosts`) e proteção contra força bruta (`429`).
 - **Permissões de Arquivos Sensíveis:** diretório de dados/chaves com `0700`, `master.key` e `state.db` com `0600`.
+
+### 6.4 Operação em Servidor Remoto e Troca Segura de Diretório Local (`v1.1.0`)
+- **Acesso ao Painel em Servidor Remoto:**
+  1. **Túnel SSH (zero portas expostas):** `ssh -L 8384:127.0.0.1:8384 usuario@servidor` mantendo o daemon em `127.0.0.1:8384`.
+  2. **Modo Remoto Nativo com Senha:** `tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password <SENHA>` (ou via *Configurações Globais* no painel Web), ideal para rede local, Tailscale/WireGuard ou Proxy Reverso HTTPS.
+  3. **OAuth2 Google em Servidor Headless:** como credenciais Desktop App do Google redirecionam o navegador do cliente para `http://127.0.0.1:<porta>/oauth/callback`, o endpoint `POST /api/v1/auth/sessions/{sessionId}/complete` (e `tuxdrive accounts add-google --headless`) permite colar a URL de retorno `http://127.0.0.1:...` para concluir a troca PKCE no servidor remoto sem precisar encaminhar portas aleatórias.
+- **Troca Segura de Diretório Local (`POST /api/v1/accounts/{id}/relocate`):**
+  - Pausa o watcher `fsnotify` e adquire o mutex exclusivo da conta.
+  - **Modo `move` (padrão):** move os arquivos atuais, `.driveignore` e `.tuxdrive/` (`os.Rename` instantâneo na mesma partição ou cópia verificada entre discos `EXDEV`), mantendo a baseline `sync_items` intacta sem novo download.
+  - **Modo `fresh`:** preserva a pasta antiga intacta no disco, zera `sync_items` da conta no SQLite para impedir que a pasta nova vazia seja interpretada como exclusão em massa no Google Drive, cria a nova estrutura e baixa novamente da nuvem.

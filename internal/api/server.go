@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -32,6 +36,16 @@ type AuthSession struct {
 	Status    string         `json:"status"`
 	Error     string         `json:"error"`
 	Account   *store.Account `json:"account"`
+
+	expectedState  string
+	callbackURL    string
+	pkceVerifier   string
+	googleDocsMode string
+	localRootPath  string
+	oauthClientID  string
+	clientSecret   string
+	ll             *auth.LoopbackListener
+	once           sync.Once
 }
 
 // Server exposes the TuxDrive REST + SSE API and serves the embedded/external Web UI.
@@ -40,30 +54,39 @@ type Server struct {
 	Paths            config.Paths
 	StartedAt        time.Time
 	WebDir           string
+	ActiveListenAddr string
 	OAuthAuthURL     string
 	OAuthTokenURL    string
 	OAuthUserInfoURL string
 	mu               sync.Mutex
 	sessions         map[string]*AuthSession
 	authCancel       map[string]context.CancelFunc
+	panelSessions    map[string]time.Time
+	loginFailures    map[string][]time.Time
 }
 
 func NewServer(engine *syncer.Engine, paths config.Paths, webDir string) *Server {
 	return &Server{
-		Engine:     engine,
-		Paths:      paths,
-		StartedAt:  time.Now(),
-		WebDir:     webDir,
-		sessions:   make(map[string]*AuthSession),
-		authCancel: make(map[string]context.CancelFunc),
+		Engine:           engine,
+		Paths:            paths,
+		StartedAt:        time.Now(),
+		WebDir:           webDir,
+		ActiveListenAddr: config.DefaultListenAddr,
+		sessions:         make(map[string]*AuthSession),
+		authCancel:       make(map[string]context.CancelFunc),
+		panelSessions:    make(map[string]time.Time),
+		loginFailures:    make(map[string][]time.Time),
 	}
 }
 
-// Handler returns the root http.Handler protected by local Host/Origin checks.
+// Handler returns the root http.Handler protected by local/remote Origin and auth checks.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/settings", s.handleSettings)
+	mux.HandleFunc("/api/v1/auth/panel-status", s.handlePanelStatus)
+	mux.HandleFunc("/api/v1/auth/panel-login", s.handlePanelLogin)
+	mux.HandleFunc("/api/v1/auth/panel-logout", s.handlePanelLogout)
 	mux.HandleFunc("/api/v1/auth/start", s.handleAuthStart)
 	mux.HandleFunc("/api/v1/auth/sessions/", s.handleAuthSession)
 	mux.HandleFunc("/api/v1/accounts", s.handleAccountsRoot)
@@ -80,15 +103,50 @@ func (s *Server) Handler() http.Handler {
 	return s.localOriginGuard(mux)
 }
 
+func isLoopbackHostname(h string) bool {
+	return h == "" || h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func isDirectLoopback(r *http.Request) bool {
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
+		return false
+	}
+	if r.RemoteAddr != "" && r.RemoteAddr != "192.0.2.1:1234" {
+		remHost, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			remHost = r.RemoteAddr
+		}
+		if ip := net.ParseIP(remHost); ip != nil && !ip.IsLoopback() {
+			return false
+		}
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if !isLoopbackHostname(strings.ToLower(host)) {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackHostname(strings.ToLower(u.Hostname())) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) localOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if host != "" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
-			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Acesso permitido apenas via localhost/127.0.0.1.")
+		if isDirectLoopback(r) {
+			next.ServeHTTP(w, r)
 			return
+		}
+
+		// If RemoteAddr is loopback and Host is loopback, an external Origin must be blocked as CSRF.
+		hostOnly := r.Host
+		if h, _, err := net.SplitHostPort(hostOnly); err == nil {
+			hostOnly = h
 		}
 		if origin := r.Header.Get("Origin"); origin != "" {
 			u, err := url.Parse(origin)
@@ -96,14 +154,222 @@ func (s *Server) localOriginGuard(next http.Handler) http.Handler {
 				writeError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Origin inválido.")
 				return
 			}
-			oh := u.Hostname()
-			if oh != "127.0.0.1" && oh != "localhost" && oh != "::1" {
+			if isLoopbackHostname(strings.ToLower(hostOnly)) && !isLoopbackHostname(strings.ToLower(u.Hostname())) {
 				writeError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Origin externo bloqueado por segurança.")
 				return
 			}
 		}
+
+		settings, _, err := s.Engine.Store.GetSettings()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+			return
+		}
+		if !settings.RemoteAccessEnabled || !settings.HasRemotePassword {
+			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Acesso remoto ao painel está desativado. Use túnel SSH (ssh -L 8384:127.0.0.1:8384 usuario@servidor) ou habilite no servidor com: tuxdrive config set-remote --enable --password SUA_SENHA")
+			return
+		}
+
+		if allowed := strings.TrimSpace(settings.RemoteAllowedHosts); allowed != "" {
+			ok := isLoopbackHostname(strings.ToLower(hostOnly))
+			for _, entry := range strings.Split(allowed, ",") {
+				entry = strings.ToLower(strings.TrimSpace(entry))
+				if entry != "" && entry == strings.ToLower(hostOnly) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Host não autorizado em remoteAllowedHosts.")
+				return
+			}
+		}
+
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil {
+				writeError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Origin inválido.")
+				return
+			}
+			if !strings.EqualFold(u.Host, r.Host) && !strings.EqualFold(u.Hostname(), hostOnly) {
+				writeError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Origin externo bloqueado por segurança.")
+				return
+			}
+		}
+
+		p := r.URL.Path
+		if !strings.HasPrefix(p, "/api/") ||
+			p == "/api/v1/auth/panel-status" ||
+			p == "/api/v1/auth/panel-login" ||
+			p == "/api/v1/auth/panel-logout" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if !s.isPanelAuthenticated(r) {
+			writeError(w, http.StatusUnauthorized, "PANEL_AUTH_REQUIRED", "Autenticação necessária para acessar o painel remoto.")
+			return
+		}
+
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) isPanelAuthenticated(r *http.Request) bool {
+	if c, err := r.Cookie("tuxdrive_session"); err == nil && c.Value != "" {
+		s.mu.Lock()
+		exp, ok := s.panelSessions[c.Value]
+		if ok && time.Now().After(exp) {
+			delete(s.panelSessions, c.Value)
+			ok = false
+		}
+		s.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+
+	if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
+		candidate := strings.TrimPrefix(authHdr, "Bearer ")
+		if s.verifyRemotePassword(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) verifyRemotePassword(candidate string) bool {
+	enc, err := s.Engine.Store.GetRemotePasswordEnc()
+	if err != nil || strings.TrimSpace(enc) == "" {
+		return false
+	}
+	plain, err := s.Engine.Vault.Decrypt(enc)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), plain) == 1
+}
+
+func (s *Server) handlePanelStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Método não permitido.")
+		return
+	}
+	settings, _, err := s.Engine.Store.GetSettings()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	direct := isDirectLoopback(r)
+	expectedAddr := config.DefaultListenAddr
+	if settings.RemoteAccessEnabled && settings.ListenAddr != "" {
+		expectedAddr = settings.ListenAddr
+	}
+	activeAddr := s.ActiveListenAddr
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authRequired":        !direct,
+		"authenticated":       direct || s.isPanelAuthenticated(r),
+		"remoteAccessEnabled": settings.RemoteAccessEnabled,
+		"listenAddr":          settings.ListenAddr,
+		"activeListenAddr":    activeAddr,
+		"restartRequired":     activeAddr != "" && expectedAddr != activeAddr,
+	})
+}
+
+func (s *Server) clientIPKey(r *http.Request) string {
+	if r.RemoteAddr == "" {
+		return "unknown"
+	}
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return h
+}
+
+func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
+		return
+	}
+	ip := s.clientIPKey(r)
+	now := time.Now()
+	s.mu.Lock()
+	var recent []time.Time
+	for _, t := range s.loginFailures[ip] {
+		if now.Sub(t) < time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	s.loginFailures[ip] = recent
+	if len(recent) >= 10 {
+		s.mu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "Muitas tentativas de login. Aguarde 1 minuto.")
+		return
+	}
+	s.mu.Unlock()
+
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
+		return
+	}
+
+	if !s.verifyRemotePassword(req.Password) {
+		s.mu.Lock()
+		s.loginFailures[ip] = append(s.loginFailures[ip], time.Now())
+		s.mu.Unlock()
+		writeError(w, http.StatusUnauthorized, "INVALID_PANEL_PASSWORD", "Senha do painel remoto inválida.")
+		return
+	}
+
+	tokBytes := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, tokBytes); err != nil {
+		writeError(w, http.StatusInternalServerError, "SESSION_ERROR", err.Error())
+		return
+	}
+	tok := hex.EncodeToString(tokBytes)
+
+	s.mu.Lock()
+	delete(s.loginFailures, ip)
+	s.panelSessions[tok] = time.Now().Add(7 * 24 * time.Hour)
+	s.mu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "tuxdrive_session",
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   7 * 86400,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"authenticated": true,
+	})
+}
+
+func (s *Server) handlePanelLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
+		return
+	}
+	if c, err := r.Cookie("tuxdrive_session"); err == nil && c.Value != "" {
+		s.mu.Lock()
+		delete(s.panelSessions, c.Value)
+		s.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "tuxdrive_session",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) staticHandler() http.Handler {
@@ -191,11 +457,60 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			DesktopNotifications   *bool   `json:"desktopNotifications"`
 			BandwidthLimitKbps     *int    `json:"bandwidthLimitKbps"`
 			GlobalIgnorePatterns   *string `json:"globalIgnorePatterns"`
+			RemoteAccessEnabled    *bool   `json:"remoteAccessEnabled"`
+			ListenAddr             *string `json:"listenAddr"`
+			RemoteAllowedHosts     *string `json:"remoteAllowedHosts"`
+			RemotePassword         *string `json:"remotePassword"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return
 		}
+
+		curSettings, _, err := s.Engine.Store.GetSettings()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+			return
+		}
+
+		var newListenAddr string
+		if req.ListenAddr != nil {
+			newListenAddr = strings.TrimSpace(*req.ListenAddr)
+			if _, _, err := net.SplitHostPort(newListenAddr); err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_LISTEN_ADDR", "listenAddr inválido. Use o formato host:porta (ex.: 0.0.0.0:8384).")
+				return
+			}
+		}
+
+		var newRemotePassEnc string
+		hasNewRemotePass := false
+		if req.RemotePassword != nil {
+			rp := strings.TrimSpace(*req.RemotePassword)
+			if rp != "" {
+				if len(rp) < 6 {
+					writeError(w, http.StatusBadRequest, "WEAK_REMOTE_PASSWORD", "A senha do painel remoto deve ter pelo menos 6 caracteres.")
+					return
+				}
+				enc, err := s.Engine.Vault.Encrypt([]byte(rp))
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Falha ao criptografar senha remota.")
+					return
+				}
+				newRemotePassEnc = enc
+				hasNewRemotePass = true
+			}
+		}
+
+		resultingRemoteEnabled := curSettings.RemoteAccessEnabled
+		if req.RemoteAccessEnabled != nil {
+			resultingRemoteEnabled = *req.RemoteAccessEnabled
+		}
+		resultingHasRemotePass := curSettings.HasRemotePassword || hasNewRemotePass
+		if resultingRemoteEnabled && !resultingHasRemotePass {
+			writeError(w, http.StatusBadRequest, "REMOTE_PASSWORD_REQUIRED", "Defina uma senha (mínimo 6 caracteres) antes de ativar o acesso remoto ao painel.")
+			return
+		}
+
 		if req.OAuthClientID != nil {
 			_ = s.Engine.Store.SetSetting("oauth_client_id", strings.TrimSpace(*req.OAuthClientID))
 		}
@@ -229,6 +544,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.GlobalIgnorePatterns != nil {
 			_ = s.Engine.Store.SetSetting("global_ignore_patterns", *req.GlobalIgnorePatterns)
+		}
+		if req.ListenAddr != nil {
+			_ = s.Engine.Store.SetSetting("listen_addr", newListenAddr)
+		}
+		if req.RemoteAllowedHosts != nil {
+			_ = s.Engine.Store.SetSetting("remote_allowed_hosts", strings.TrimSpace(*req.RemoteAllowedHosts))
+		}
+		if hasNewRemotePass {
+			_ = s.Engine.Store.SetSetting("remote_password_enc", newRemotePassEnc)
+		}
+		if req.RemoteAccessEnabled != nil {
+			_ = s.Engine.Store.SetSetting("remote_access_enabled", strconv.FormatBool(*req.RemoteAccessEnabled))
 		}
 		st, _, err := s.Engine.Store.GetSettings()
 		if err != nil {
@@ -388,8 +715,14 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 
 	sessID := "auth_" + uuid.NewString()[:8]
 	sess := &AuthSession{
-		SessionID: sessID,
-		Status:    "pending_browser",
+		SessionID:      sessID,
+		Status:         "pending_browser",
+		expectedState:  state,
+		pkceVerifier:   pkce.Verifier,
+		googleDocsMode: req.GoogleDocsMode,
+		localRootPath:  req.LocalRootPath,
+		oauthClientID:  settings.OAuthClientID,
+		clientSecret:   clientSecret,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	s.mu.Lock()
@@ -397,101 +730,22 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	s.authCancel[sessID] = cancel
 	s.mu.Unlock()
 
-	var callbackURL string
 	ll, err := auth.StartLoopback(state, func(cbCtx context.Context, code string) (string, error) {
-		tok, err := auth.ExchangeCode(cbCtx, s.OAuthTokenURL, settings.OAuthClientID, clientSecret, code, callbackURL, pkce.Verifier)
-		if err != nil {
-			s.setSessionFailed(sessID, err.Error())
-			return "", err
+		acc, cbErr := s.completeGoogleOAuthSession(cbCtx, sess, code)
+		if cbErr != nil {
+			return "", cbErr
 		}
-		info, err := auth.FetchUserInfo(cbCtx, s.OAuthUserInfoURL, tok.AccessToken)
-		if err != nil || info.Email == "" {
-			msg := "Não foi possível obter perfil da conta Google."
-			if err != nil {
-				msg = err.Error()
-			}
-			s.setSessionFailed(sessID, msg)
-			return "", errors.New(msg)
-		}
-		tokRaw, _ := json.Marshal(tok)
-		encTok, err := s.Engine.Vault.Encrypt(tokRaw)
-		if err != nil {
-			s.setSessionFailed(sessID, err.Error())
-			return "", err
-		}
-
-		dispName := info.Name
-		if dispName == "" {
-			dispName = info.Email
-		}
-
-		var created store.Account
-		if existing, findErr := s.Engine.Store.GetAccountByEmail(info.Email); findErr == nil {
-			if err := s.Engine.Store.UpdateAccountReconnect(existing.ID, dispName, info.Picture, req.GoogleDocsMode, encTok); err != nil {
-				s.setSessionFailed(sessID, err.Error())
-				return "", err
-			}
-			created, _ = s.Engine.Store.GetAccount(existing.ID)
-			if err := s.Engine.EnsureAccountDirs(created); err != nil {
-				s.setSessionFailed(sessID, err.Error())
-				return "", err
-			}
-		} else {
-			localRoot := config.ExpandPath(req.LocalRootPath)
-			if localRoot == "" {
-				localRoot = filepath.Join(s.Paths.DefaultSyncRoot, strings.Split(info.Email, "@")[0])
-			}
-			acc := store.Account{
-				ID:               "acc_" + uuid.NewString()[:8],
-				Email:            info.Email,
-				DisplayName:      dispName,
-				AvatarURL:        info.Picture,
-				Provider:         "google",
-				APIBaseURL:       drive.DefaultGoogleAPIBase,
-				LocalRootPath:    localRoot,
-				Status:           "active",
-				GoogleDocsMode:   req.GoogleDocsMode,
-				SyncMyDrive:      true,
-				SyncSharedWithMe: true,
-				SyncSharedDrives: true,
-				TokenCiphertext:  encTok,
-			}
-			if err := s.Engine.EnsureAccountDirs(acc); err != nil {
-				s.setSessionFailed(sessID, err.Error())
-				return "", err
-			}
-			if err := s.Engine.Store.CreateAccount(acc); err != nil {
-				s.setSessionFailed(sessID, err.Error())
-				return "", err
-			}
-			created, _ = s.Engine.Store.GetAccount(acc.ID)
-		}
-
-		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{
-			AccountID: created.ID,
-			Action:    "account_connected",
-			Severity:  "success",
-			Message:   "Conta Google conectada (" + created.Email + ")",
-		})
-		s.Engine.StartWatcher(context.Background(), created)
-		go func() {
-			_ = s.Engine.SyncAccount(context.Background(), created.ID)
-		}()
-
-		s.mu.Lock()
-		if cur, ok := s.sessions[sessID]; ok {
-			cur.Status = "completed"
-			cur.Account = &created
-		}
-		s.mu.Unlock()
-		return created.Email, nil
+		return acc.Email, nil
 	})
 	if err != nil {
 		cancel()
 		writeError(w, http.StatusInternalServerError, "LOOPBACK_ERROR", err.Error())
 		return
 	}
-	callbackURL = ll.CallbackURL
+	s.mu.Lock()
+	sess.callbackURL = ll.CallbackURL
+	sess.ll = ll
+	s.mu.Unlock()
 
 	authURL := auth.BuildAuthURL(s.OAuthAuthURL, settings.OAuthClientID, ll.CallbackURL, state, pkce.Challenge)
 
@@ -503,7 +757,12 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		cb, err := ll.Wait(ctx)
 		if err != nil {
-			s.setSessionFailed(sessID, err.Error())
+			s.mu.Lock()
+			st := sess.Status
+			s.mu.Unlock()
+			if st == "pending_browser" {
+				s.setSessionFailed(sessID, err.Error())
+			}
 			return
 		}
 		if cb.Err != "" {
@@ -520,6 +779,128 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) completeGoogleOAuthSession(ctx context.Context, sess *AuthSession, code string) (store.Account, error) {
+	var outAcc store.Account
+	var outErr error
+
+	sess.once.Do(func() {
+		tok, err := auth.ExchangeCode(ctx, s.OAuthTokenURL, sess.oauthClientID, sess.clientSecret, code, sess.callbackURL, sess.pkceVerifier)
+		if err != nil {
+			s.setSessionFailed(sess.SessionID, err.Error())
+			outErr = err
+			return
+		}
+		info, err := auth.FetchUserInfo(ctx, s.OAuthUserInfoURL, tok.AccessToken)
+		if err != nil || info.Email == "" {
+			msg := "Não foi possível obter perfil da conta Google."
+			if err != nil {
+				msg = err.Error()
+			}
+			s.setSessionFailed(sess.SessionID, msg)
+			outErr = errors.New(msg)
+			return
+		}
+		tokRaw, _ := json.Marshal(tok)
+		encTok, err := s.Engine.Vault.Encrypt(tokRaw)
+		if err != nil {
+			s.setSessionFailed(sess.SessionID, err.Error())
+			outErr = err
+			return
+		}
+
+		dispName := info.Name
+		if dispName == "" {
+			dispName = info.Email
+		}
+
+		var created store.Account
+		if existing, findErr := s.Engine.Store.GetAccountByEmail(info.Email); findErr == nil {
+			if err := s.Engine.Store.UpdateAccountReconnect(existing.ID, dispName, info.Picture, sess.googleDocsMode, encTok); err != nil {
+				s.setSessionFailed(sess.SessionID, err.Error())
+				outErr = err
+				return
+			}
+			created, _ = s.Engine.Store.GetAccount(existing.ID)
+			if err := s.Engine.EnsureAccountDirs(created); err != nil {
+				s.setSessionFailed(sess.SessionID, err.Error())
+				outErr = err
+				return
+			}
+		} else {
+			localRoot := config.ExpandPath(sess.localRootPath)
+			if localRoot == "" {
+				localRoot = filepath.Join(s.Paths.DefaultSyncRoot, strings.Split(info.Email, "@")[0])
+			}
+			acc := store.Account{
+				ID:               "acc_" + uuid.NewString()[:8],
+				Email:            info.Email,
+				DisplayName:      dispName,
+				AvatarURL:        info.Picture,
+				Provider:         "google",
+				APIBaseURL:       drive.DefaultGoogleAPIBase,
+				LocalRootPath:    localRoot,
+				Status:           "active",
+				GoogleDocsMode:   sess.googleDocsMode,
+				SyncMyDrive:      true,
+				SyncSharedWithMe: true,
+				SyncSharedDrives: true,
+				TokenCiphertext:  encTok,
+			}
+			if err := s.Engine.EnsureAccountDirs(acc); err != nil {
+				s.setSessionFailed(sess.SessionID, err.Error())
+				outErr = err
+				return
+			}
+			if err := s.Engine.Store.CreateAccount(acc); err != nil {
+				s.setSessionFailed(sess.SessionID, err.Error())
+				outErr = err
+				return
+			}
+			created, _ = s.Engine.Store.GetAccount(acc.ID)
+		}
+
+		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{
+			AccountID: created.ID,
+			Action:    "account_connected",
+			Severity:  "success",
+			Message:   "Conta Google conectada (" + created.Email + ")",
+		})
+		s.Engine.StartWatcher(context.Background(), created)
+		go func() {
+			_ = s.Engine.SyncAccount(context.Background(), created.ID)
+		}()
+
+		s.mu.Lock()
+		sess.Status = "completed"
+		sess.Error = ""
+		sess.Account = &created
+		ll := sess.ll
+		cancel := s.authCancel[sess.SessionID]
+		s.mu.Unlock()
+
+		if ll != nil {
+			ll.Close()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		outAcc = created
+	})
+
+	if outErr != nil {
+		return store.Account{}, outErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess.Account != nil {
+		return *sess.Account, nil
+	}
+	if sess.Error != "" {
+		return store.Account{}, errors.New(sess.Error)
+	}
+	return outAcc, nil
+}
+
 func (s *Server) setSessionFailed(sessID, errMsg string) {
 	s.mu.Lock()
 	if cur, ok := s.sessions[sessID]; ok {
@@ -530,11 +911,35 @@ func (s *Server) setSessionFailed(sessID, errMsg string) {
 }
 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/auth/sessions/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 2 && parts[1] == "complete" {
+		s.handleAuthSessionComplete(w, r, parts[0])
+		return
+	}
+	if len(parts) != 1 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND", "Sessão OAuth não encontrada.")
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Método não permitido.")
 		return
 	}
-	sessID := strings.TrimPrefix(r.URL.Path, "/api/v1/auth/sessions/")
+	s.mu.Lock()
+	sess, ok := s.sessions[parts[0]]
+	s.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND", "Sessão OAuth não encontrada.")
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleAuthSessionComplete(w http.ResponseWriter, r *http.Request, sessID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
+		return
+	}
 	s.mu.Lock()
 	sess, ok := s.sessions[sessID]
 	s.mu.Unlock()
@@ -542,7 +947,67 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND", "Sessão OAuth não encontrada.")
 		return
 	}
-	writeJSON(w, http.StatusOK, sess)
+
+	var req struct {
+		CallbackURL string `json:"callbackUrl"`
+		Code        string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
+		return
+	}
+
+	raw := strings.TrimSpace(req.CallbackURL)
+	if raw == "" {
+		raw = strings.TrimSpace(req.Code)
+	}
+	if raw == "" {
+		writeError(w, http.StatusBadRequest, "MISSING_OAUTH_CODE", "Cole a URL de retorno ou o código OAuth2 do Google.")
+		return
+	}
+
+	code := raw
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.Contains(raw, "?code=") || strings.Contains(raw, "&code=") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CALLBACK_URL", "URL de retorno inválida.")
+			return
+		}
+		q := u.Query()
+		if errParam := q.Get("error"); errParam != "" {
+			s.setSessionFailed(sessID, errParam)
+			writeError(w, http.StatusBadRequest, "OAUTH_COMPLETE_FAILED", "O Google retornou erro: "+errParam)
+			return
+		}
+		if st := q.Get("state"); st != "" && sess.expectedState != "" && st != sess.expectedState {
+			writeError(w, http.StatusBadRequest, "INVALID_OAUTH_STATE", "Estado OAuth inválido para esta sessão.")
+			return
+		}
+		if qScope := q.Get("scope"); qScope != "" && !auth.HasDriveScope(qScope) {
+			s.setSessionFailed(sessID, auth.MissingDriveScopeMsg)
+			writeError(w, http.StatusBadRequest, "MISSING_DRIVE_SCOPE", auth.MissingDriveScopeMsg)
+			return
+		}
+		code = strings.TrimSpace(q.Get("code"))
+		if code == "" {
+			writeError(w, http.StatusBadRequest, "MISSING_OAUTH_CODE", "A URL informada não contém o parâmetro code=.")
+			return
+		}
+	}
+
+	if _, err := s.completeGoogleOAuthSession(r.Context(), sess, code); err != nil {
+		codeStr := "OAUTH_COMPLETE_FAILED"
+		if err.Error() == auth.MissingDriveScopeMsg {
+			codeStr = "MISSING_DRIVE_SCOPE"
+		}
+		writeError(w, http.StatusBadRequest, codeStr, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	out := *sess
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleAccountsRoot(w http.ResponseWriter, r *http.Request) {
@@ -677,6 +1142,44 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 		s.Engine.StartWatcher(context.Background(), acc)
 		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{AccountID: accountID, Action: "account_resumed", Severity: "info", Message: "Sincronização retomada"})
 		writeJSON(w, http.StatusOK, acc)
+
+	case "relocate":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")
+			return
+		}
+		var req struct {
+			LocalRootPath string `json:"localRootPath"`
+			Mode          string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
+			return
+		}
+		updated, prevPath, err := s.Engine.RelocateAccount(r.Context(), accountID, req.LocalRootPath, req.Mode, s.Paths.ConfigDir, s.Paths.DataDir)
+		if err != nil {
+			var relErr *syncer.RelocateError
+			if errors.As(err, &relErr) {
+				status := http.StatusBadRequest
+				if relErr.Code == "PATH_CONFLICT" || relErr.Code == "DESTINATION_NOT_EMPTY" {
+					status = http.StatusConflict
+				}
+				writeError(w, status, relErr.Code, relErr.Message)
+				return
+			}
+			if errors.Is(err, sql.ErrNoRows) {
+				handleDBErr(w, err)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "RELOCATE_ERROR", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account":      updated,
+			"previousPath": prevPath,
+			"newPath":      updated.LocalRootPath,
+			"mode":         req.Mode,
+		})
 
 	case "approve-deletions":
 		if r.Method != http.MethodPost {

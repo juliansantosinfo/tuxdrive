@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Save, Trash2 } from 'lucide-react';
+import { FolderOpen, Loader2, Save, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type { Account, GoogleDocsMode } from '../types/api';
 import { IgnorePresetsEditor } from './IgnorePresetsEditor';
@@ -24,6 +24,13 @@ export function AccountSettingsTab({
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
   const [error, setError] = useState('');
+
+  // Relocate modal
+  const [relocateOpen, setRelocateOpen] = useState(false);
+  const [newLocalRootPath, setNewLocalRootPath] = useState('');
+  const [relocateMode, setRelocateMode] = useState<'move' | 'fresh'>('move');
+  const [relocating, setRelocating] = useState(false);
+  const [relocateError, setRelocateError] = useState('');
 
   // Disconnect modal
   const [disconnectOpen, setDisconnectOpen] = useState(false);
@@ -75,6 +82,29 @@ export function AccountSettingsTab({
     }
   };
 
+  const handleRelocate = async () => {
+    if (!newLocalRootPath.trim()) {
+      setRelocateError('Informe o novo diretório local para esta conta.');
+      return;
+    }
+    setRelocating(true);
+    setRelocateError('');
+    setSavedMsg('');
+    try {
+      const res = await api.relocateAccount(account.id, {
+        newLocalRootPath: newLocalRootPath.trim(),
+        mode: relocateMode,
+      });
+      onAccountUpdated(res.account);
+      setRelocateOpen(false);
+      setSavedMsg(`Pasta local alterada para ${res.newPath}.`);
+    } catch (err) {
+      setRelocateError(err instanceof Error ? err.message : 'Não foi possível alterar a pasta local.');
+    } finally {
+      setRelocating(false);
+    }
+  };
+
   const handleDisconnect = async () => {
     setDisconnecting(true);
     setError('');
@@ -95,9 +125,30 @@ export function AccountSettingsTab({
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
           Preferências de Sincronização
         </h3>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          Pasta local: <code>{account.localRootPath}</code>
-        </p>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-slate-800/50">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <FolderOpen className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+              Pasta Local dos Arquivos
+            </div>
+            <p className="mt-1 break-all font-mono text-xs text-slate-900 dark:text-slate-100">
+              {account.localRootPath}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setNewLocalRootPath(account.localRootPath);
+              setRelocateMode('move');
+              setRelocateError('');
+              setRelocateOpen(true);
+            }}
+            className="shrink-0 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Alterar Pasta Local...
+          </button>
+        </div>
 
         <div className="mt-4 space-y-4">
           <div>
@@ -200,6 +251,100 @@ export function AccountSettingsTab({
           </button>
         </div>
       </div>
+
+      <Modal
+        open={relocateOpen}
+        onClose={() => setRelocateOpen(false)}
+        title={`Alterar pasta local de ${account.email}`}
+        description="Escolha onde os arquivos desta conta ficarão salvos no computador ou servidor."
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-4">
+          <div>
+            <label htmlFor="relocate-path" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+              Novo diretório no computador ou servidor
+            </label>
+            <input
+              id="relocate-path"
+              type="text"
+              value={newLocalRootPath}
+              onChange={(e) => setNewLocalRootPath(e.target.value)}
+              placeholder="~/Dados/GoogleDrive"
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Aceita <code>~/</code> ou caminho absoluto (ex.: <code>/mnt/storage/GoogleDrive</code>).
+            </p>
+          </div>
+
+          <fieldset className="space-y-2.5">
+            <legend className="text-sm font-medium text-slate-700 dark:text-slate-300">
+              O que fazer com os arquivos já sincronizados?
+            </legend>
+
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/60">
+              <input
+                type="radio"
+                name="relocate-mode"
+                checked={relocateMode === 'move'}
+                onChange={() => setRelocateMode('move')}
+                className="mt-1"
+              />
+              <div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Mover arquivos já baixados para a nova pasta (Recomendado)
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  Transfere seus arquivos atuais para o novo local sem precisar baixar tudo novamente do Google Drive.
+                </p>
+              </div>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/60">
+              <input
+                type="radio"
+                name="relocate-mode"
+                checked={relocateMode === 'fresh'}
+                onChange={() => setRelocateMode('fresh')}
+                className="mt-1"
+              />
+              <div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Criar pasta limpa e baixar tudo novamente da nuvem
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  Mantém a pasta antiga intacta como cópia local e baixa os arquivos do zero na nova pasta, sem apagar nada no Google Drive.
+                </p>
+              </div>
+            </label>
+          </fieldset>
+
+          {relocateError && (
+            <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200">
+              {relocateError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setRelocateOpen(false)}
+              className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={relocating}
+              onClick={() => void handleRelocate()}
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {relocating && <Loader2 className="h-4 w-4 animate-spin" />}
+              {relocating ? 'Movendo arquivos...' : 'Confirmar Alteração'}
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={disconnectOpen}

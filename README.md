@@ -32,7 +32,27 @@ make build
 ./dist/tuxdrive sync
 ./dist/tuxdrive conflicts list
 ./dist/tuxdrive conflicts resolve-all --resolution keep_both
+
+# Alterar diretório local de uma conta já conectada
+./dist/tuxdrive accounts set-path <accountId> --path ~/NovoTuxDrive --mode move
 ```
+
+## Acesso em Servidor Remoto (Headless / VPS)
+Por padrão, o TuxDrive escuta apenas em `127.0.0.1:8384`. Em servidores remotos, você tem duas opções:
+1. **Túnel SSH (mais simples, sem expor porta):**
+   ```bash
+   ssh -L 8384:127.0.0.1:8384 usuario@seu-servidor
+   ```
+   Depois abra `http://127.0.0.1:8384` no seu navegador local.
+2. **Acesso remoto protegido por senha:**
+   ```bash
+   tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password "SuaSenhaForte"
+   systemctl --user restart tuxdrive.service
+   ```
+   Para conectar o Google Drive via terminal SSH sem navegador no servidor:
+   ```bash
+   tuxdrive accounts add-google --headless
+   ```
 
 ## Instalação Linux
 - **Modo usuário (sem `sudo`):** `./packaging/install.sh --user`
