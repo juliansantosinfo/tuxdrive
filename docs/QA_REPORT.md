@@ -82,3 +82,34 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
 ## 6. Veredito Final
 
 **APROVADO** — Projeto TuxDrive v1.0.0 apto para entrega.
+
+---
+
+## 7. Homologação TuxDrive `v1.0.1` (OAuth2 `client_secret`, Expansão `~/` e Drive v3 Real)
+
+**Data:** 2026-12-20  
+**Commit Auditado:** `c26d04c` (`HEAD~1..HEAD`)  
+**Veredito `v1.0.1`:** **APROVADO**
+
+### 7.1. Suítes Automatizadas (Sem Cache)
+
+| Suíte | Comando Executado | Resultado |
+|---|---|---|
+| Go + Race Detector | `CGO_ENABLED=1 go test -race -count=1 -v ./...` | **PASS** (`api`: `TestRESTEndpointsAndOriginGuard`, `TestOAuthSecretValidationInlineAndSyncCallback`; `crypto`; `ignore`; `syncer`: inclui `TestRealRootIDAndSharedWithMeExternalParent`) |
+| Frontend Vitest | `cd web && npm test` | **PASS** (9/9 testes em `tests/App.test.tsx`, incluindo validação de `Client Secret`, importação JSON `installed` e badge de cofre) |
+| Frontend Typecheck | `cd web && npx tsc -b --noEmit` | **PASS** (0 erros, sem alterar `web/dist`) |
+
+### 7.2. Execução E2E Real do Binário `dist/tuxdrive` (`v1.0.1` em `/tmp/tuxdrive-qa-101-*`)
+
+- **Versão & `oauthConfigured`:** `GET /api/v1/status` retornou `"version": "1.0.1"` e `"oauthConfigured": false` quando apenas `oauthClientId` estava salvo sem `oauthClientSecret`, mudando para `true` somente após salvar ambos.
+- **Bloqueio `400 MISSING_CLIENT_SECRET`:** `POST /api/v1/auth/start` com `provider: "google"` sem `oauthClientSecret` falhou imediatamente com HTTP `400` e código `MISSING_CLIENT_SECRET` antes de iniciar fluxo de navegador.
+- **Credenciais Inline & Criptografia no SQLite:** `POST /api/v1/auth/start` com `oauthClientId` + `oauthClientSecret` salvou ambos e iniciou `status: "pending_browser"`; leitura direta de `state.db` (`app_settings.oauth_client_secret_enc`) confirmou armazenamento cifrado (sem texto puro) e `GET /api/v1/settings` retornou `hasOauthClientSecret: true` sem expor o segredo.
+- **Preservação em `PUT /api/v1/settings`:** envio de `oauthClientSecret: ""` preservou `hasOauthClientSecret: true` já salvo.
+- **Expansão de `~/`:** criação de conta com `localRootPath: "~/TuxDrive/teste"` e `HOME` isolado expandiu para `<HOME>/TuxDrive/teste` no disco, sem criar diretório literal `~`.
+- **Importação CLI `--json`:** `dist/tuxdrive config set-oauth --json <client_secret.json>` importou o formato `{"installed": {"client_id": ..., "client_secret": ...}}` do Google Cloud Console corretamente.
+
+### 7.3. Revisão de Código (`internal/drive/client.go` & `internal/syncer/reconcile.go`) e Empacotamento
+
+- **`internal/drive/client.go`:** `CreateFolder` e `UploadNewFile` omitem `driveId` quando `apiBase` aponta para `googleapis.com` e usam `driveID` em `parents` quando `parentID == ""`.
+- **`internal/syncer/reconcile.go`:** `buildRemoteSnapshot` resolve `realRootID` via `client.GetFileMeta(ctx, "root")` (`isRootParent`) e trata itens `sharedWithMe` com parent externo ausente em `byID` como raiz de `Compartilhados comigo`.
+- **Pacote `.deb` & Checksums:** `sha256sum -c dist/SHA256SUMS` (`tuxdrive: OK`, `tuxdrive_1.0.1_amd64.deb: OK`); `dpkg-deb --info` confirmou `Version: 1.0.1` e `dpkg-deb --contents` confirmou estrutura completa em `/usr/bin/tuxdrive`, `systemd/user`, `applications`, `icons` e `kio/nautilus`.
