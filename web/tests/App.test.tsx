@@ -1,0 +1,502 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../src/App';
+import type {
+  Account,
+  ActivityItem,
+  Conflict,
+  DaemonStatus,
+  GlobalSettings,
+  TreeItem,
+} from '../src/types/api';
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  url: string;
+  listeners: Record<string, ((ev: MessageEvent) => void)[]> = {};
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  closed = false;
+
+  constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+    this.listeners[type] = this.listeners[type] ?? [];
+    this.listeners[type].push(cb);
+  }
+
+  removeEventListener(type: string, cb: (ev: MessageEvent) => void) {
+    this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== cb);
+  }
+
+  emit(type: string, payload: unknown) {
+    const ev = new MessageEvent(type, { data: JSON.stringify(payload) });
+    for (const cb of this.listeners[type] ?? []) {
+      cb(ev);
+    }
+    if (type === 'message' && this.onmessage) {
+      this.onmessage(ev);
+    }
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+function makeAccount(overrides: Partial<Account> = {}): Account {
+  return {
+    id: 'acc_01',
+    email: 'julian@simulador.local',
+    displayName: 'Julian Santos',
+    avatarUrl: '',
+    provider: 'simulator',
+    localRootPath: '/var/lib/openbot/TuxDrive/julian',
+    status: 'active',
+    lastError: '',
+    googleDocsMode: 'shortcut',
+    syncMyDrive: true,
+    syncSharedWithMe: true,
+    syncSharedDrives: true,
+    quotaUsedBytes: 10485760,
+    quotaTotalBytes: 16106127360,
+    trackedFilesCount: 42,
+    openConflictsCount: 0,
+    pendingDeletesCount: 0,
+    lastSyncedAt: '2026-12-20T06:15:00Z',
+    accountIgnorePatterns: '*.tmp',
+    ...overrides,
+  };
+}
+
+function makeSettings(overrides: Partial<GlobalSettings> = {}): GlobalSettings {
+  return {
+    oauthClientId: '',
+    hasOauthClientSecret: false,
+    syncIntervalSeconds: 30,
+    maxConcurrentTransfers: 4,
+    massDeleteThreshold: 25,
+    desktopNotifications: true,
+    bandwidthLimitKbps: 0,
+    globalIgnorePatterns: '.tuxdrive/**\n*.swp',
+    ...overrides,
+  };
+}
+
+function makeStatus(accounts: Account[], settings: GlobalSettings): DaemonStatus {
+  const openConflicts = accounts.reduce((sum, a) => sum + a.openConflictsCount, 0);
+  const pendingDeleteApprovals = accounts.reduce((sum, a) => sum + a.pendingDeletesCount, 0);
+  const totalTrackedFiles = accounts.reduce((sum, a) => sum + a.trackedFilesCount, 0);
+  return {
+    version: '1.0.0',
+    uptimeSeconds: 120,
+    daemonState: openConflicts > 0 || pendingDeleteApprovals > 0 ? 'attention_required' : 'idle',
+    simulatorRunning: true,
+    simulatorUrl: 'http://127.0.0.1:8385',
+    oauthConfigured: Boolean(settings.oauthClientId),
+    summary: {
+      totalAccounts: accounts.length,
+      activeAccounts: accounts.filter((a) => a.status === 'active').length,
+      syncingItems: 0,
+      openConflicts,
+      pendingDeleteApprovals,
+      totalTrackedFiles,
+    },
+  };
+}
+
+interface MockBackendState {
+  accounts: Account[];
+  settings: GlobalSettings;
+  treeItems: TreeItem[];
+  conflicts: Conflict[];
+  activities: ActivityItem[];
+  calls: { method: string; url: string; body?: unknown }[];
+}
+
+function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendState {
+  const state: MockBackendState = {
+    accounts: initial.accounts ?? [],
+    settings: initial.settings ?? makeSettings(),
+    treeItems: initial.treeItems ?? [
+      {
+        driveFileId: 'fld_projetos',
+        parentId: 'root',
+        name: 'Projetos 2026',
+        mimeType: 'application/vnd.google-apps.folder',
+        isFolder: true,
+        isGoogleDoc: false,
+        sizeBytes: 0,
+        modifiedTime: '2026-12-20T05:00:00Z',
+        webViewLink: 'https://drive.google.com/drive/folders/fld_projetos',
+        selected: true,
+        syncState: 'synced',
+        localRelPath: 'Meu Drive/Projetos 2026',
+      },
+    ],
+    conflicts: initial.conflicts ?? [],
+    activities: initial.activities ?? [],
+    calls: [],
+  };
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      state.calls.push({ method, url, body });
+
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      if (url === '/api/v1/status' && method === 'GET') {
+        return json(makeStatus(state.accounts, state.settings));
+      }
+
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return json(state.settings);
+      }
+
+      if (url === '/api/v1/settings' && method === 'PUT') {
+        state.settings = {
+          ...state.settings,
+          ...body,
+          hasOauthClientSecret: Boolean(body.oauthClientSecret) || state.settings.hasOauthClientSecret,
+        };
+        return json(state.settings);
+      }
+
+      if (url === '/api/v1/accounts' && method === 'GET') {
+        return json({ accounts: state.accounts });
+      }
+
+      if (url === '/api/v1/auth/start' && method === 'POST') {
+        if (body.provider === 'simulator') {
+          const newAcc = makeAccount({
+            id: `acc_0${state.accounts.length + 1}`,
+            email: body.simulatorEmail || 'julian@simulador.local',
+            displayName: body.simulatorDisplayName || 'Julian Workspace',
+            localRootPath: body.localRootPath,
+            googleDocsMode: body.googleDocsMode,
+          });
+          state.accounts.push(newAcc);
+          return json({
+            sessionId: 'auth_sim_01',
+            status: 'completed',
+            authUrl: '',
+            callbackUrl: '',
+            account: newAcc,
+          });
+        }
+        return json({
+          sessionId: 'auth_google_01',
+          status: 'pending_browser',
+          authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+          callbackUrl: 'http://127.0.0.1:43125/oauth/callback',
+          account: null,
+        });
+      }
+
+      if (url.startsWith('/api/v1/accounts/') && url.includes('/tree')) {
+        return json({
+          accountId: state.accounts[0]?.id ?? 'acc_01',
+          section: 'my_drive',
+          parentId: 'root',
+          items: state.treeItems,
+        });
+      }
+
+      if (url.endsWith('/selective-sync') && method === 'PUT') {
+        for (const rule of body.rules) {
+          const item = state.treeItems.find((i) => i.driveFileId === rule.driveFolderId);
+          if (item) item.selected = rule.enabled;
+        }
+        return json({ updated: body.rules.length, rules: body.rules });
+      }
+
+      if (url.endsWith('/sync') && method === 'POST') {
+        return json({ status: 'sync_triggered', accountId: 'acc_01' }, 202);
+      }
+
+      if (url.endsWith('/approve-deletions') && method === 'POST') {
+        const acc = state.accounts[0];
+        if (acc) {
+          acc.status = 'active';
+          acc.pendingDeletesCount = 0;
+        }
+        return json(acc);
+      }
+
+      if (url === '/api/v1/simulator/inject-remote-change' && method === 'POST') {
+        return json({ ok: true, driveFileId: 'sim_file_99', newChangeToken: '20' });
+      }
+
+      if (url.startsWith('/api/v1/conflicts?') && method === 'GET') {
+        const u = new URL(url, 'http://127.0.0.1');
+        const st = u.searchParams.get('status') || 'open';
+        const filtered =
+          st === 'all' ? state.conflicts : state.conflicts.filter((c) => c.status === st);
+        return json({ conflicts: filtered });
+      }
+
+      if (url === '/api/v1/conflicts/resolve-all' && method === 'POST') {
+        let resolvedCount = 0;
+        for (const c of state.conflicts) {
+          if (c.status === 'open') {
+            c.status = 'resolved';
+            c.resolution = body.resolution;
+            resolvedCount += 1;
+          }
+        }
+        if (state.accounts[0]) state.accounts[0].openConflictsCount = 0;
+        return json({ resolvedCount });
+      }
+
+      if (url.match(/\/api\/v1\/conflicts\/[^/]+\/resolve$/) && method === 'POST') {
+        const id = url.split('/')[4];
+        const c = state.conflicts.find((x) => x.id === id);
+        if (c) {
+          c.status = 'resolved';
+          c.resolution = body.resolution;
+        }
+        if (state.accounts[0]) {
+          state.accounts[0].openConflictsCount = state.conflicts.filter(
+            (x) => x.status === 'open',
+          ).length;
+        }
+        return json(c);
+      }
+
+      if (url.startsWith('/api/v1/activity?') && method === 'GET') {
+        return json({ items: state.activities });
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+$/) && method === 'GET') {
+        return json(state.accounts[0]);
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+$/) && method === 'PATCH') {
+        state.accounts[0] = { ...state.accounts[0], ...body };
+        return json(state.accounts[0]);
+      }
+
+      return json({ error: { code: 'NOT_FOUND', message: `Rota não mockada: ${method} ${url}` } }, 404);
+    }),
+  );
+
+  return state;
+}
+
+describe('TuxDrive Web UI', () => {
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('exibe estado zero e conecta conta no Simulador em 1 clique', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [] });
+
+    render(<App />);
+
+    expect(await screen.findByText('Bem-vindo ao TuxDrive')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Conectar nova conta ao TuxDrive')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /Conectar no Simulador \(1 clique\)/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('julian@simulador.local')).toBeInTheDocument();
+    });
+    expect(state.calls.some((c) => c.url === '/api/v1/auth/start' && c.method === 'POST')).toBe(true);
+    expect(screen.getByText('Projetos 2026')).toBeInTheDocument();
+  });
+
+  it('abre diálogo de proteção ao desmarcar pasta no Selective Sync', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+
+    const checkbox = await screen.findByLabelText('Sincronizar pasta Projetos 2026');
+    expect(checkbox).toBeChecked();
+
+    await user.click(checkbox);
+    expect(screen.getByText('1 alteração pendente')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Aplicar Seleção' }));
+    expect(
+      screen.getByText('O que fazer com as cópias locais das pastas desmarcadas?'),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Confirmar Seleção' }));
+
+    await waitFor(() => {
+      const putCall = state.calls.find((c) => c.url.endsWith('/selective-sync') && c.method === 'PUT');
+      expect(putCall).toBeDefined();
+      expect((putCall?.body as { removeUnselectedLocalCopies: boolean }).removeUnselectedLocalCopies).toBe(false);
+    });
+  });
+
+  it('exibe conflitos lado a lado e permite resolução em lote (Resolver Todos)', async () => {
+    const user = userEvent.setup();
+    const conflicts: Conflict[] = [
+      {
+        id: 'cfl_01',
+        accountId: 'acc_01',
+        accountEmail: 'julian@simulador.local',
+        driveFileId: 'file_1',
+        originalRelPath: 'Meu Drive/orcamento.xlsx',
+        conflictRelPath: 'Meu Drive/orcamento (Conflito Local).xlsx',
+        reason: 'concurrent_edit',
+        localSizeBytes: 48200,
+        remoteSizeBytes: 51900,
+        localModifiedAt: '2026-12-20T06:09:50Z',
+        remoteModifiedAt: '2026-12-20T06:09:55Z',
+        status: 'open',
+        resolution: '',
+        detectedAt: '2026-12-20T06:10:00Z',
+        resolvedAt: '',
+      },
+      {
+        id: 'cfl_02',
+        accountId: 'acc_01',
+        accountEmail: 'julian@simulador.local',
+        driveFileId: 'file_2',
+        originalRelPath: 'Meu Drive/contrato.pdf',
+        conflictRelPath: 'Meu Drive/contrato (Conflito Local).pdf',
+        reason: 'concurrent_edit',
+        localSizeBytes: 12000,
+        remoteSizeBytes: 14000,
+        localModifiedAt: '2026-12-20T06:11:00Z',
+        remoteModifiedAt: '2026-12-20T06:11:10Z',
+        status: 'open',
+        resolution: '',
+        detectedAt: '2026-12-20T06:11:20Z',
+        resolvedAt: '',
+      },
+    ];
+
+    const state = setupMockFetch({
+      accounts: [makeAccount({ openConflictsCount: 2 })],
+      conflicts,
+    });
+
+    render(<App />);
+
+    const conflictsTab = await screen.findByRole('tab', { name: /Conflitos/i });
+    await user.click(conflictsTab);
+
+    expect(await screen.findByRole('heading', { name: 'Meu Drive/orcamento.xlsx' })).toBeInTheDocument();
+    expect(screen.getByText('Resolução em lote (2 conflitos abertos)')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Resolver Todos (2)' }));
+
+    await waitFor(() => {
+      expect(
+        state.calls.some((c) => c.url === '/api/v1/conflicts/resolve-all' && c.method === 'POST'),
+      ).toBe(true);
+    });
+    expect(
+      await screen.findByText(
+        'Nenhum conflito pendente. Seus arquivos estão em harmonia entre o computador e a nuvem.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('exibe banner crítico do disjuntor anti-deleção e restaura arquivos da nuvem', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [makeAccount({ status: 'mass_delete_paused', pendingDeletesCount: 31 })],
+    });
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Sincronização pausada por segurança')).toBeInTheDocument();
+    expect(within(alert).getByText(/31 arquivos/)).toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: 'Restaurar arquivos da nuvem' }));
+
+    await waitFor(() => {
+      const call = state.calls.find((c) => c.url.endsWith('/approve-deletions'));
+      expect(call).toBeDefined();
+      expect((call?.body as { action: string }).action).toBe('restore_from_remote');
+    });
+  });
+
+  it('dispara simulação de evento na nuvem pelo menu do cabeçalho', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+
+    const simBtn = await screen.findByRole('button', { name: /Simular evento na nuvem/i });
+    await user.click(simBtn);
+    await user.click(screen.getByRole('menuitem', { name: /Criar\/Editar arquivo na nuvem/i }));
+
+    await waitFor(() => {
+      expect(
+        state.calls.some(
+          (c) => c.url === '/api/v1/simulator/inject-remote-change' && c.method === 'POST',
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it('adiciona preset .driveignore em 1 clique nas configurações globais e recebe SSE ao vivo', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+
+    await screen.findByText('julian@simulador.local');
+
+    // Emit SSE activity_added
+    act(() => {
+      MockEventSource.instances[0].emit('sync_update', {
+        type: 'activity_added',
+        activity: {
+          id: 99,
+          accountId: 'acc_01',
+          accountEmail: 'julian@simulador.local',
+          action: 'upload',
+          severity: 'success',
+          itemPath: 'Meu Drive/relatorio-ao-vivo.pdf',
+          message: 'Enviado via SSE',
+          bytesTransferred: 2048,
+          createdAt: '2026-12-20T06:20:00Z',
+        },
+      });
+    });
+
+    await user.click(screen.getByRole('tab', { name: 'Atividades' }));
+    expect(await screen.findByText('Meu Drive/relatorio-ao-vivo.pdf')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Configurações Globais' }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'node_modules/**' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Salvar Configurações' }));
+
+    await waitFor(() => {
+      const putCall = state.calls.find((c) => c.url === '/api/v1/settings' && c.method === 'PUT');
+      expect(putCall).toBeDefined();
+      expect((putCall?.body as { globalIgnorePatterns: string }).globalIgnorePatterns).toContain(
+        'node_modules/**',
+      );
+    });
+  });
+});
