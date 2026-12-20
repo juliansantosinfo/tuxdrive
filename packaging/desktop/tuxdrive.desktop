@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TuxDrive
+Comment=Sincronizador bidirecional Google Drive para Linux
+Exec=xdg-open http://127.0.0.1:8384
+Icon=tuxdrive
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true

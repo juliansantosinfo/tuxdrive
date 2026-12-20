@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -lt 1 ]; then
+  exit 0
+fi
+LINK="$(tuxdrive share-link "$1" 2>/dev/null || true)"
+if [ -z "$LINK" ]; then
+  notify-send -a "TuxDrive" "TuxDrive" "Arquivo não possui link do Google Drive."
+  exit 1
+fi
+if command -v wl-copy >/dev/null 2>&1; then
+  printf '%s' "$LINK" | wl-copy
+elif command -v xclip >/dev/null 2>&1; then
+  printf '%s' "$LINK" | xclip -selection clipboard
+elif command -v xsel >/dev/null 2>&1; then
+  printf '%s' "$LINK" | xsel --clipboard --input
+fi
+notify-send -a "TuxDrive" "Link copiado" "$LINK"

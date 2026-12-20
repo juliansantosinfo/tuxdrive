@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+for target in "$@"; do
+  tuxdrive open-web "$target" || notify-send -a "TuxDrive" "TuxDrive" "Arquivo não sincronizado com o Drive: $target"
+done

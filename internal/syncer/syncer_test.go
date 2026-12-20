@@ -1,0 +1,242 @@
+package syncer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tuxdrive/tuxdrive/internal/crypto"
+	"github.com/tuxdrive/tuxdrive/internal/drive"
+	"github.com/tuxdrive/tuxdrive/internal/store"
+)
+
+func setupTestEngine(t *testing.T) (*Engine, *drive.Simulator, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	vault, err := crypto.OpenVault(filepath.Join(tmp, "master.key"))
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sim := drive.NewSimulator()
+	if err := sim.Start("127.0.0.1:0"); err != nil {
+		t.Fatalf("sim start: %v", err)
+	}
+	t.Cleanup(func() { _ = sim.Close() })
+
+	eng := NewEngine(st, vault, sim)
+	return eng, sim, tmp
+}
+
+func addSimAccount(t *testing.T, eng *Engine, sim *drive.Simulator, id, email, root, docsMode string) store.Account {
+	t.Helper()
+	sim.EnsureAccount(email, email)
+	acc := store.Account{
+		ID:               id,
+		Email:            email,
+		DisplayName:      email,
+		Provider:         "simulator",
+		APIBaseURL:       sim.BaseURL(),
+		LocalRootPath:    root,
+		Status:           "active",
+		GoogleDocsMode:   docsMode,
+		SyncMyDrive:      true,
+		SyncSharedWithMe: true,
+		SyncSharedDrives: true,
+		TokenCiphertext:  "sim",
+	}
+	if err := eng.Store.CreateAccount(acc); err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	return acc
+}
+
+func TestBidirectionalSyncGoogleDocsAndConflicts(t *testing.T) {
+	ctx := context.Background()
+	eng, sim, tmp := setupTestEngine(t)
+
+	root1 := filepath.Join(tmp, "acc1")
+	acc := addSimAccount(t, eng, sim, "acc_1", "user1@sim.local", root1, "shortcut")
+
+	// 1. Initial sync downloads My Drive, Shared with me, Shared Drives, and .gdoc shortcuts
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	readmePath := filepath.Join(root1, SectionMyDrive, "Projetos 2026", "README.md")
+	if _, err := os.Stat(readmePath); err != nil {
+		t.Fatalf("expected downloaded README.md: %v", err)
+	}
+	sharedManual := filepath.Join(root1, SectionSharedWithMe, "Manual da Equipe.pdf")
+	if _, err := os.Stat(sharedManual); err != nil {
+		t.Fatalf("expected Shared with me file: %v", err)
+	}
+	sharedDriveArch := filepath.Join(root1, SectionSharedDrives, "Engenharia", "Arquitetura.md")
+	if _, err := os.Stat(sharedDriveArch); err != nil {
+		t.Fatalf("expected Shared Drive file: %v", err)
+	}
+	gdocPath := filepath.Join(root1, SectionMyDrive, "Ata de Reunião.gdoc")
+	gdocBytes, err := os.ReadFile(gdocPath)
+	if err != nil {
+		t.Fatalf("expected .gdoc shortcut: %v", err)
+	}
+	var shortcut map[string]string
+	if err := json.Unmarshal(gdocBytes, &shortcut); err != nil || shortcut["url"] == "" {
+		t.Fatalf("invalid .gdoc JSON: %s", string(gdocBytes))
+	}
+
+	// 2. Local new file + .driveignore filtering
+	if err := os.WriteFile(filepath.Join(root1, ".driveignore"), []byte("*.ignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localNote := filepath.Join(root1, SectionMyDrive, "nota-local.txt")
+	if err := os.WriteFile(localNote, []byte("conteudo local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ignoredFile := filepath.Join(root1, SectionMyDrive, "temp.ignored")
+	if err := os.WriteFile(ignoredFile, []byte("nao subir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("upload sync: %v", err)
+	}
+	if _, err := eng.Store.GetSyncItemByRelPath(acc.ID, SectionMyDrive+"/nota-local.txt"); err != nil {
+		t.Fatalf("expected nota-local.txt to be tracked: %v", err)
+	}
+	if _, err := eng.Store.GetSyncItemByRelPath(acc.ID, SectionMyDrive+"/temp.ignored"); err == nil {
+		t.Fatalf("ignored file should not be tracked")
+	}
+
+	// 3. Concurrent edit conflict -> Keep Both + Resolve Keep Local
+	if err := os.WriteFile(localNote, []byte("edicao local conflitante"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sim.InjectRemoteChange(drive.InjectChangeRequest{
+		AccountEmail:  acc.Email,
+		Section:       "my_drive",
+		RemoteRelPath: "nota-local.txt",
+		Operation:     "upsert",
+		MimeType:      "text/plain",
+		Content:       "edicao remota conflitante",
+	}); err != nil {
+		t.Fatalf("inject remote change: %v", err)
+	}
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("conflict sync: %v", err)
+	}
+
+	conflicts, err := eng.Store.ListConflicts("open", acc.ID)
+	if err != nil || len(conflicts) != 1 {
+		t.Fatalf("expected 1 open conflict, got %d (err=%v)", len(conflicts), err)
+	}
+	cfl := conflicts[0]
+	if !strings.Contains(cfl.ConflictRelPath, "(Conflito Local ") {
+		t.Fatalf("unexpected conflict rel path: %s", cfl.ConflictRelPath)
+	}
+	// Resolve with keep_local
+	resolved, err := eng.ResolveConflict(ctx, cfl.ID, "keep_local")
+	if err != nil || resolved.Status != "resolved" {
+		t.Fatalf("resolve conflict failed: %v", err)
+	}
+	finalLocal, _ := os.ReadFile(localNote)
+	if string(finalLocal) != "edicao local conflitante" {
+		t.Fatalf("expected keep_local content, got %q", string(finalLocal))
+	}
+
+	// 4. Multi-account with export_office mode
+	root2 := filepath.Join(tmp, "acc2")
+	acc2 := addSimAccount(t, eng, sim, "acc_2", "user2@sim.local", root2, "export_office")
+	if err := eng.SyncAccount(ctx, acc2.ID); err != nil {
+		t.Fatalf("acc2 sync: %v", err)
+	}
+	exportedDocx := filepath.Join(root2, SectionMyDrive, "Ata de Reunião.docx")
+	if _, err := os.Stat(exportedDocx); err != nil {
+		t.Fatalf("expected exported .docx in export_office mode: %v", err)
+	}
+}
+
+func TestSelectiveSyncAndMassDeleteCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	eng, sim, tmp := setupTestEngine(t)
+
+	root := filepath.Join(tmp, "acc_cb")
+	acc := addSimAccount(t, eng, sim, "acc_cb", "cb@sim.local", root, "shortcut")
+
+	// Inject 10 extra files so mass-delete >= 50% triggers reliably
+	for i := 1; i <= 10; i++ {
+		_, _, err := sim.InjectRemoteChange(drive.InjectChangeRequest{
+			AccountEmail:  acc.Email,
+			Section:       "my_drive",
+			RemoteRelPath: fmt.Sprintf("Lote/arquivo_%02d.txt", i),
+			Operation:     "upsert",
+			MimeType:      "text/plain",
+			Content:       fmt.Sprintf("conteudo %d", i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// Selective Sync: disable Financeiro and remove local copies
+	items, _ := eng.Store.ListSyncItems(acc.ID)
+	var finFolderID string
+	for _, it := range items {
+		if it.IsFolder && it.RemoteName == "Financeiro" {
+			finFolderID = it.DriveFileID
+			break
+		}
+	}
+	if finFolderID == "" {
+		t.Fatalf("Financeiro folder not found")
+	}
+	_, err := eng.ApplySelectiveSync(ctx, acc.ID, []store.SelectiveSyncRule{{
+		Section:       "my_drive",
+		DriveFolderID: finFolderID,
+		RemoteName:    "Financeiro",
+		RemotePath:    SectionMyDrive + "/Financeiro",
+		Enabled:       false,
+	}}, true)
+	if err != nil {
+		t.Fatalf("ApplySelectiveSync: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, SectionMyDrive, "Financeiro", "orcamento.xlsx")); !os.IsNotExist(err) {
+		t.Fatalf("expected Financeiro local copy to be moved to trash")
+	}
+
+	// Trigger Mass-Delete Circuit Breaker by removing all 10 files in Lote/
+	if err := os.RemoveAll(filepath.Join(root, SectionMyDrive, "Lote")); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("sync after mass delete: %v", err)
+	}
+	updatedAcc, _ := eng.Store.GetAccount(acc.ID)
+	if updatedAcc.Status != "mass_delete_paused" {
+		t.Fatalf("expected mass_delete_paused, got %s", updatedAcc.Status)
+	}
+
+	// Restore from remote
+	restoredAcc, err := eng.ApproveDeletions(ctx, acc.ID, "restore_from_remote")
+	if err != nil {
+		t.Fatalf("ApproveDeletions restore: %v", err)
+	}
+	if restoredAcc.Status != "active" {
+		t.Fatalf("expected active after restore, got %s", restoredAcc.Status)
+	}
+	if _, err := os.Stat(filepath.Join(root, SectionMyDrive, "Lote", "arquivo_01.txt")); err != nil {
+		t.Fatalf("expected restored file: %v", err)
+	}
+}

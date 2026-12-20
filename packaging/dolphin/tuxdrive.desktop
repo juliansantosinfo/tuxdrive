@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/all;
+Actions=openDrive;copyLink;
+
+[Desktop Action openDrive]
+Name=Abrir no Google Drive (TuxDrive)
+Icon=tuxdrive
+Exec=tuxdrive open-web %f
+
+[Desktop Action copyLink]
+Name=Copiar Link do Google Drive (TuxDrive)
+Icon=tuxdrive
+Exec=bash -lc 'LINK=$(tuxdrive share-link %f) && (command -v wl-copy >/dev/null && printf "%s" "$LINK" | wl-copy || printf "%s" "$LINK" | xclip -sel clip) && notify-send -a TuxDrive "Link copiado" "$LINK"'

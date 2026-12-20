@@ -1,0 +1,11 @@
+[Unit]
+Description=TuxDrive - Sincronizador Google Drive para Linux
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/tuxdrive daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
