@@ -113,3 +113,31 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
 - **`internal/drive/client.go`:** `CreateFolder` e `UploadNewFile` omitem `driveId` quando `apiBase` aponta para `googleapis.com` e usam `driveID` em `parents` quando `parentID == ""`.
 - **`internal/syncer/reconcile.go`:** `buildRemoteSnapshot` resolve `realRootID` via `client.GetFileMeta(ctx, "root")` (`isRootParent`) e trata itens `sharedWithMe` com parent externo ausente em `byID` como raiz de `Compartilhados comigo`.
 - **Pacote `.deb` & Checksums:** `sha256sum -c dist/SHA256SUMS` (`tuxdrive: OK`, `tuxdrive_1.0.1_amd64.deb: OK`); `dpkg-deb --info` confirmou `Version: 1.0.1` e `dpkg-deb --contents` confirmou estrutura completa em `/usr/bin/tuxdrive`, `systemd/user`, `applications`, `icons` e `kio/nautilus`.
+
+---
+
+## 8. Homologação TuxDrive `v1.0.2` (Escopo OAuth Drive, Reconexão 1-Clique e Erros 403/401)
+
+**Data:** 2026-12-20  
+**Commit Auditado:** `967f210` (`HEAD~1..HEAD`)  
+**Veredito `v1.0.2`:** **APROVADO**
+
+### 8.1. Suítes Automatizadas (Sem Cache)
+
+| Suíte | Comando Executado | Resultado |
+|---|---|---|
+| Go + Race Detector | `CGO_ENABLED=1 go test -race -count=1 -v ./...` | **PASS** (`api`: `TestOAuthSecretValidationInlineAndSyncCallback` com validação de callback sem/com escopo Drive e `include_granted_scopes=true`; `syncer`: `TestInsufficientScopeTransitionsToNeedsReauth`) |
+| Frontend Vitest | `cd web && npm test` | **PASS** (10/10 testes em `tests/App.test.tsx`, incluindo tradução de `ACCESS_TOKEN_SCOPE_INSUFFICIENT` e abertura de `Reconectar` pré-preenchido) |
+| Frontend Typecheck | `cd web && npx tsc -b --noEmit` | **PASS** (0 erros, sem alterar `web/dist`) |
+
+### 8.2. Execução E2E Real do Binário `dist/tuxdrive` (`v1.0.2` em `/tmp/tuxdrive-qa-102-*`)
+
+- **Versão & Assets Embarcados:** `./dist/tuxdrive version` retornou `tuxdrive 1.0.2`; `GET /api/v1/status` retornou `"version": "1.0.2"`; `/` serviu os novos assets `/assets/index-BgYAt2KT.js` (`javascript`) e `/assets/index-BwLcT7cn.css` (`text/css`).
+- **Rejeição de Escopo Ausente no `/oauth/callback`:** `authUrl` incluiu `include_granted_scopes=true`; requisição ao `callbackUrl` com `scope=openid email profile` (sem `https://www.googleapis.com/auth/drive`) foi rejeitada sincronamente com HTTP `400` e mensagem em português (`Permissão do Google Drive não foi marcada...`), marcando a sessão como `failed`.
+- **Transição `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` → `needs_reauth`:** conta apontada para servidor Drive simulado retornando `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` transitou automaticamente após `POST /api/v1/accounts/{id}/sync` para `status: "needs_reauth"` com `lastError` amigável em português (`Permissão insuficiente no Google Drive: clique em Reconectar...`).
+
+### 8.3. Empacotamento e Checksums (`v1.0.2`)
+
+- `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.0.2_amd64.deb: OK`.
+- `dpkg-deb --info dist/tuxdrive_1.0.2_amd64.deb`: `Package: tuxdrive`, `Version: 1.0.2`, `Architecture: amd64`.
+- `dpkg-deb --contents dist/tuxdrive_1.0.2_amd64.deb`: `/usr/bin/tuxdrive`, `systemd/user/tuxdrive.service`, `.desktop`, ícone SVG e integrações KIO/Nautilus íntegros.
