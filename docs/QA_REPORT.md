@@ -141,3 +141,43 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
 - `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.0.2_amd64.deb: OK`.
 - `dpkg-deb --info dist/tuxdrive_1.0.2_amd64.deb`: `Package: tuxdrive`, `Version: 1.0.2`, `Architecture: amd64`.
 - `dpkg-deb --contents dist/tuxdrive_1.0.2_amd64.deb`: `/usr/bin/tuxdrive`, `systemd/user/tuxdrive.service`, `.desktop`, ícone SVG e integrações KIO/Nautilus íntegros.
+
+---
+
+## 9. Homologação TuxDrive `v1.1.0` (Modo Remoto Protegido, OAuth Manual & Realocação de Pasta)
+
+**Data:** 2026-12-20  
+**Commit Auditado:** `8aa95fb` (`HEAD~1..HEAD`)  
+**Veredito `v1.1.0`:** **REPROVADO**
+
+### 9.1. Falha Bloqueante Encontrada (Divergência de Contrato)
+
+- **Divergência no payload de `POST /api/v1/accounts/{accountId}/relocate` (`newLocalRootPath` vs `localRootPath`):**
+  - `docs/API_CONTRACT.md` (linha 278) e `web/src/types/api.ts` (linha 84, `RelocateAccountRequest`) definem e enviam o campo **`newLocalRootPath`**.
+  - `internal/api/server.go` (linha 1152) decodifica **`localRootPath`** (`LocalRootPath string \`json:"localRootPath"\``), e `cmd/tuxdrive/main.go` (linha 280, `set-path`) também envia `"localRootPath"`.
+  - **Reprodução E2E em `dist/tuxdrive` (`v1.1.0`):** `POST /api/v1/accounts/{id}/relocate` com `{"newLocalRootPath": "/tmp/.../dirB", "mode": "move"}` retornou **`400 Bad Request`**: `{"error":{"code":"INVALID_PATH","message":"Caminho inválido ou diretório crítico do sistema."}}`. Qualquer tentativa da UI Web React (`AccountSettingsTab.tsx` → `api.relocateAccount`) de realocar a pasta local falha em produção.
+  - **Correção recomendada:** alinhar `internal/api/server.go` (linha 1152) e `cmd/tuxdrive/main.go` (linha 280) para usar `newLocalRootPath` conforme `docs/API_CONTRACT.md` e `web/src/types/api.ts` (opcionalmente aceitando `localRootPath` como fallback de retrocompatibilidade, se desejado) e atualizar `internal/api/server_test.go` para testar `newLocalRootPath`.
+
+### 9.2. Demais Itens Verificados na `v1.1.0`
+
+| Item | Resultado | Observação |
+|---|---|---|
+| Suíte Go (`CGO_ENABLED=1 go test -race -count=1 -v ./...`) | **PASS** | `TestRemotePanelAuthAndSettings`, `TestManualOAuthSessionComplete`, `TestRelocateAccountMoveFreshAndRejections` passaram |
+| Suíte Frontend (`cd web && npm test && npx tsc -b --noEmit`) | **PASS** | 13/13 testes Vitest + `tsc` sem erros |
+| `dist/tuxdrive version` & `GET /api/v1/status` | **PASS** | `1.1.0` |
+| `tuxdrive config set-remote --enable --password ...` (offline) | **PASS** | Subiu automaticamente em `0.0.0.0:<porta>`, senha cifrada em `state.db` (`remote_password_enc`), nunca exposta em `GET /api/v1/settings` |
+| Acesso Remoto (`X-Forwarded-For` externo) | **PASS** | `/` e `/api/v1/auth/panel-status` abertos; `/api/v1/status` retornou `401 PANEL_AUTH_REQUIRED`; `panel-login` emitiu cookie `tuxdrive_session`; `panel-logout` revogou; `Origin` externo bloqueado (`403 FORBIDDEN_ORIGIN`); 10 falhas dispararam `429 TOO_MANY_ATTEMPTS` |
+| `POST /api/v1/auth/sessions/{id}/complete` | **PASS** | Rejeitou escopo incompleto (`400 MISSING_DRIVE_SCOPE`) e state inválido (`400 INVALID_OAUTH_STATE`) |
+| `RelocateAccount` (`move` e `fresh` quando enviado `localRootPath`) | **PASS** | `move` preservou arquivos e `.driveignore` sem deletar no Drive; `fresh` preservou pasta anterior e baixou limpo na nova pasta; `DESTINATION_NOT_EMPTY` retornou `409` |
+| Empacotamento (`dist/tuxdrive_1.1.0_amd64.deb` & `SHA256SUMS`) | **PASS** | `Version: 1.1.0`, checksums `OK` |
+
+### 9.3. Revalidação `v1.1.0` Pós-Correção — Veredito Final: **APROVADO**
+
+- **Correção Auditada:** `internal/api/server.go` (`newLocalRootPath` com fallback `localRootPath` e normalização `mode` vazio → `"move"`), `cmd/tuxdrive/main.go` (`set-path` enviando `newLocalRootPath`) e `internal/api/server_test.go` (`TestRelocateEndpointContract`).
+- **Testes `internal/api`:** `CGO_ENABLED=1 go test -race -count=1 -v ./internal/api` — **PASS** (5/5 testes, incluindo `TestRelocateEndpointContract`).
+- **Execução E2E Real em `dist/tuxdrive` (`v1.1.0`):**
+  - `POST /api/v1/accounts/{id}/relocate` com `{"newLocalRootPath": "...", "mode": "move"}` retornou `200 OK`, moveu os arquivos e retornou `"mode": "move"`.
+  - `POST /api/v1/accounts/{id}/relocate` omitindo `mode` (`{"newLocalRootPath": "..."}`) retornou `200 OK` com `"mode": "move"`.
+  - `POST /api/v1/accounts/{id}/relocate` com `{"newLocalRootPath": "...", "mode": "fresh"}` retornou `200 OK`, preservou a pasta anterior intacta no disco e baixou os arquivos limpos na nova pasta.
+  - CLI `tuxdrive accounts set-path --path ... --mode move <id>` retornou `200 OK` com `"newPath"` e `"mode": "move"` corretos.
+- **Empacotamento & Checksums:** `sha256sum -c dist/SHA256SUMS` (`tuxdrive: OK`, `tuxdrive_1.1.0_amd64.deb: OK`) e `dpkg-deb --info dist/tuxdrive_1.1.0_amd64.deb` (`Version: 1.1.0`) validados.

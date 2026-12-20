@@ -1,23 +1,29 @@
 # TuxDrive
 
-Sincronizador bidirecional **Google Drive para Linux** em Go (open-source, licença MIT).
+Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.1.0`, open-source, licença MIT).
+
+---
 
 ## Recursos Principais
-- **Sincronização Bidirecional 3-Vias** com baseline em SQLite (WAL) e detecção real de conflitos (*Manter Ambos*).
-- **Múltiplas Contas Simultâneas** sem limite por e-mail (`Meu Drive`, `Compartilhados comigo`, `Drives Compartilhados`).
+
+- **Sincronização Bidirecional 3-Vias:** estado baseline em SQLite (WAL) com detecção real de conflitos (*Manter Ambos*).
+- **Múltiplas Contas Simultâneas:** sem limite por e-mail (`Meu Drive`, `Compartilhados comigo`, `Drives Compartilhados`).
 - **Google Docs / Sheets / Slides:** escolha por conta entre atalhos (`.gdoc`/`.gsheet`/`.gslides`), exportação Office (`.docx`/`.xlsx`/`.pptx`), `.pdf` ou ignorar.
-- **Selective Sync Granular:** escolha exatamente quais pastas sincronizar localmente.
+- **Selective Sync Granular:** selecione exatamente quais pastas remotas sincronizar localmente.
 - **Segurança em Primeiro Lugar:**
-  - Cofre `AES-256-GCM` (`0600`) para tokens OAuth2 e segredos.
+  - Cofre `AES-256-GCM` (`0600`) para tokens OAuth2 e senha do painel remoto.
   - OAuth 2.0 PKCE (`S256`) com BYO Client ID e listener loopback local.
-  - Disjuntor de exclusão em massa (*Mass-Delete Circuit Breaker*) + lixeira local (`.tuxdrive/trash/`) + envio apenas para Lixeira do Drive.
-  - Proteção contra Path Traversal e validação `Host`/`Origin` na API local (`127.0.0.1:8384`).
-- **Simulador Local Google Drive v3:** incluído no binário para demonstração e testes determinísticos sem depender de conta externa.
-- **Integração Linux:** `systemd --user`, `.driveignore`, notificações `notify-send`, `tray`, scripts para Nautilus e menu de contexto para KDE Dolphin.
+  - Disjuntor de exclusão em massa (*Mass-Delete Circuit Breaker*) + lixeira local (`.tuxdrive/trash/`) + envio apenas para a Lixeira do Google Drive.
+  - Proteção contra *Path Traversal* e validação `Host`/`Origin` na API local (`127.0.0.1:8384`), além de autenticação por cookie `HttpOnly` e proteção contra força bruta no modo remoto.
+- **Simulador Local Google Drive v3:** embutido no binário para demonstração e testes determinísticos sem depender de conta externa.
+- **Integração Linux:** `systemd --user`, `.driveignore`, notificações `notify-send`, bandeja (`tray`), scripts para Nautilus e menu de contexto para KDE Dolphin.
+
+---
 
 ## Uso Rápido
+
 ```bash
-# Compilar e testar
+# Compilar e rodar testes
 make test
 make build
 
@@ -27,37 +33,88 @@ make build
 # Conectar conta no Simulador Local via CLI
 ./dist/tuxdrive accounts add-simulator --email julian@simulador.local
 
+# Conectar conta Google real (abre navegador local)
+./dist/tuxdrive accounts add-google
+
 # Ver status, disparar sync e gerenciar conflitos
 ./dist/tuxdrive status
 ./dist/tuxdrive sync
 ./dist/tuxdrive conflicts list
 ./dist/tuxdrive conflicts resolve-all --resolution keep_both
-
-# Alterar diretório local de uma conta já conectada
-./dist/tuxdrive accounts set-path <accountId> --path ~/NovoTuxDrive --mode move
 ```
 
-## Acesso em Servidor Remoto (Headless / VPS)
-Por padrão, o TuxDrive escuta apenas em `127.0.0.1:8384`. Em servidores remotos, você tem duas opções:
-1. **Túnel SSH (mais simples, sem expor porta):**
-   ```bash
-   ssh -L 8384:127.0.0.1:8384 usuario@seu-servidor
-   ```
-   Depois abra `http://127.0.0.1:8384` no seu navegador local.
-2. **Acesso remoto protegido por senha:**
-   ```bash
-   tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password "SuaSenhaForte"
-   systemctl --user restart tuxdrive.service
-   ```
-   Para conectar o Google Drive via terminal SSH sem navegador no servidor:
-   ```bash
-   tuxdrive accounts add-google --headless
-   ```
+---
+
+## Acesso Seguro em Servidor Remoto (Headless / VPS)
+
+Por padrão, o TuxDrive escuta apenas em `127.0.0.1:8384`. Para administrar o painel Web em um servidor remoto, escolha uma das duas opções:
+
+### Opção A — Túnel SSH (zero portas expostas, funciona sempre)
+
+Mantenha o daemon escutando apenas localmente e encaminhe a porta via SSH:
+
+```bash
+ssh -L 8384:127.0.0.1:8384 usuario@ip-do-servidor
+```
+
+Depois, abra `http://127.0.0.1:8384` no navegador da sua máquina local.
+
+### Opção B — Acesso Direto pela Rede com Senha Obrigatória
+
+Recomendado para uso em **Tailscale / WireGuard**, rede privada ou atrás de **Proxy Reverso HTTPS**:
+
+```bash
+# Ativa o modo remoto com senha obrigatória (mínimo 6 caracteres)
+tuxdrive config set-remote --enable --listen 0.0.0.0:8384 --password SUA_SENHA
+
+# Reinicie o serviço para aplicar o novo endereço de escuta
+systemctl --user restart tuxdrive.service
+```
+
+> Você também pode ativar e configurar o modo remoto pela interface Web em **Configurações Globais** (reiniciando o serviço em seguida quando alterar o endereço de escuta). Para desativar via CLI: `tuxdrive config set-remote --disable`.
+
+### Login Google OAuth2 em Servidor Sem Navegador (Headless)
+
+Como o OAuth2 Desktop App do Google redireciona o navegador para `http://127.0.0.1:<porta>/oauth/callback`, em servidores sem interface gráfica você pode concluir o login de duas formas:
+
+- **Pelo Painel Web:** inicie a conexão da conta Google, abra a URL de autorização no navegador do seu computador e, após o redirecionamento, cole a URL completa (`http://127.0.0.1:.../oauth/callback?code=...&state=...`) no campo de conclusão manual do painel.
+- **Pela CLI:** execute o comando abaixo e siga o prompt interativo para colar a URL de retorno:
+  ```bash
+  tuxdrive accounts add-google --headless
+  ```
+
+---
+
+## Troca Segura do Diretório Local (`localRootPath`)
+
+Você pode mover a pasta local de uma conta já conectada sem perder dados nem quebrar a sincronização:
+
+- **Pelo Painel Web:** acesse a aba **Configurações** da conta e clique em **Alterar Pasta Local...**.
+- **Pela CLI:**
+  ```bash
+  tuxdrive accounts set-path <accountId> --path /novo/caminho --mode move|fresh
+  ```
+
+| Modo | Comportamento | Quando usar |
+| :--- | :--- | :--- |
+| **`move`** *(padrão recomendado)* | Pausa o watcher, move os arquivos atuais, `.driveignore` e `.tuxdrive/` para o novo caminho (inclusive entre discos diferentes) e mantém a baseline intacta, **sem re-download**. | Quando você quer apenas mudar a pasta de lugar ou de disco sem baixar tudo novamente. |
+| **`fresh`** | Mantém a pasta antiga intacta no disco, zera o catálogo local (`sync_items`) **sem apagar nada no Google Drive**, cria a nova estrutura e baixa tudo limpo no novo diretório. | Quando você quer recomeçar do zero em um novo diretório preservando a cópia antiga como backup local. |
+
+---
 
 ## Instalação Linux
+
 - **Modo usuário (sem `sudo`):** `./packaging/install.sh --user`
-- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.0.0_amd64.deb`
+- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.1.0_amd64.deb`
 - **Serviço systemd:** `tuxdrive service install`
 
+---
+
+## Documentação Técnica
+
+- [Arquitetura do Sistema](docs/ARCHITECTURE.md)
+- [Contrato da API REST + SSE](docs/API_CONTRACT.md)
+
 ## Licença
+
 MIT — veja [LICENSE](LICENSE).

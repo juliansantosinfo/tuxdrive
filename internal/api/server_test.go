@@ -515,3 +515,57 @@ func TestManualOAuthSessionComplete(t *testing.T) {
 		t.Fatalf("expected 200 completed session with headless@gmail.com, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRelocateEndpointContract(t *testing.T) {
+	h, tmp := setupTestServer(t)
+
+	// Connect simulator account
+	oldRoot := filepath.Join(tmp, "drive-old")
+	startBody, _ := json.Marshal(map[string]any{
+		"provider":      "simulator",
+		"email":         "relocate@example.com",
+		"localRootPath": oldRoot,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
+	req.Host = "127.0.0.1:8384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start simulator failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startOut struct {
+		Account store.Account `json:"account"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &startOut); err != nil {
+		t.Fatal(err)
+	}
+	if startOut.Account.ID == "" {
+		t.Fatalf("expected account ID in auth/start response: %s", rec.Body.String())
+	}
+
+	// Relocate using canonical frontend payload {"newLocalRootPath": "...", "mode": "move"}
+	newRoot := filepath.Join(tmp, "drive-new")
+	relocateBody, _ := json.Marshal(map[string]string{
+		"newLocalRootPath": newRoot,
+		"mode":             "move",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+startOut.Account.ID+"/relocate", bytes.NewReader(relocateBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from relocate, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var relOut struct {
+		Account      store.Account `json:"account"`
+		PreviousPath string        `json:"previousPath"`
+		NewPath      string        `json:"newPath"`
+		Mode         string        `json:"mode"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &relOut); err != nil {
+		t.Fatal(err)
+	}
+	if relOut.NewPath != newRoot || relOut.PreviousPath != oldRoot || relOut.Mode != "move" || relOut.Account.LocalRootPath != newRoot {
+		t.Fatalf("unexpected relocate response: %+v", relOut)
+	}
+}

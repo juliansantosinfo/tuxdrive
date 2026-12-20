@@ -277,8 +277,8 @@ func runAccounts(apiBase string, args []string) {
 		}
 		u := fmt.Sprintf("%s/api/v1/accounts/%s/relocate", apiBase, fs.Arg(0))
 		fmt.Println(string(mustReq(http.MethodPost, u, map[string]string{
-			"localRootPath": config.ExpandPath(*newPath),
-			"mode":          *mode,
+			"newLocalRootPath": config.ExpandPath(*newPath),
+			"mode":             *mode,
 		})))
 	default:
 		fatalf("Subcomando accounts desconhecido: %s", sub)

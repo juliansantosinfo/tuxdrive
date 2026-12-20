@@ -1149,14 +1149,23 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var req struct {
-			LocalRootPath string `json:"localRootPath"`
-			Mode          string `json:"mode"`
+			NewLocalRootPath string `json:"newLocalRootPath"`
+			LocalRootPath    string `json:"localRootPath"`
+			Mode             string `json:"mode"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 			return
 		}
-		updated, prevPath, err := s.Engine.RelocateAccount(r.Context(), accountID, req.LocalRootPath, req.Mode, s.Paths.ConfigDir, s.Paths.DataDir)
+		targetPath := strings.TrimSpace(req.NewLocalRootPath)
+		if targetPath == "" {
+			targetPath = strings.TrimSpace(req.LocalRootPath)
+		}
+		effectiveMode := strings.TrimSpace(req.Mode)
+		if effectiveMode == "" {
+			effectiveMode = "move"
+		}
+		updated, prevPath, err := s.Engine.RelocateAccount(r.Context(), accountID, targetPath, effectiveMode, s.Paths.ConfigDir, s.Paths.DataDir)
 		if err != nil {
 			var relErr *syncer.RelocateError
 			if errors.As(err, &relErr) {
@@ -1178,7 +1187,7 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 			"account":      updated,
 			"previousPath": prevPath,
 			"newPath":      updated.LocalRootPath,
-			"mode":         req.Mode,
+			"mode":         effectiveMode,
 		})
 
 	case "approve-deletions":
