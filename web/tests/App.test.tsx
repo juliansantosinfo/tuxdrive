@@ -499,4 +499,105 @@ describe('TuxDrive Web UI', () => {
       );
     });
   });
+
+  it('exige Client Secret obrigatório ao conectar Conta Google Real e envia Client ID + Secret', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [] });
+
+    render(<App />);
+
+    await screen.findByText('Bem-vindo ao TuxDrive');
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /Conta Google Real/i }));
+
+    expect(within(dialog).getByLabelText('Pasta no computador')).toHaveValue('~/TuxDrive/google');
+
+    const clientIdInput = within(dialog).getByLabelText('Client ID do Google Cloud');
+    await user.type(clientIdInput, '999-demo.apps.googleusercontent.com');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Conectar com Google' }));
+
+    expect(
+      within(dialog).getByText(
+        /Informe o Client Secret \(GOCSPX-\.\.\.\) da sua credencial Desktop App do Google Cloud/i,
+      ),
+    ).toBeInTheDocument();
+    expect(state.calls.some((c) => c.url === '/api/v1/auth/start')).toBe(false);
+
+    const secretInput = within(dialog).getByLabelText('Client Secret do Google Cloud (obrigatório)');
+    await user.type(secretInput, 'GOCSPX-segredo-teste-123');
+    await user.click(within(dialog).getByRole('button', { name: 'Conectar com Google' }));
+
+    await waitFor(() => {
+      const startCall = state.calls.find((c) => c.url === '/api/v1/auth/start' && c.method === 'POST');
+      expect(startCall).toBeDefined();
+      expect(startCall?.body).toMatchObject({
+        provider: 'google',
+        oauthClientId: '999-demo.apps.googleusercontent.com',
+        oauthClientSecret: 'GOCSPX-segredo-teste-123',
+      });
+    });
+
+    const putCall = state.calls.find((c) => c.url === '/api/v1/settings' && c.method === 'PUT');
+    expect(putCall?.body).toMatchObject({
+      oauthClientId: '999-demo.apps.googleusercontent.com',
+      oauthClientSecret: 'GOCSPX-segredo-teste-123',
+    });
+  });
+
+  it('importa JSON installed do Google Cloud e preenche Client ID + Client Secret automaticamente', async () => {
+    const user = userEvent.setup();
+    setupMockFetch({ accounts: [] });
+
+    render(<App />);
+
+    await screen.findByText('Bem-vindo ao TuxDrive');
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /Conta Google Real/i }));
+
+    const fileInput = within(dialog).getByLabelText('Importar JSON do Google Cloud') as HTMLInputElement;
+    const jsonPayload = JSON.stringify({
+      installed: {
+        client_id: 'imported-123.apps.googleusercontent.com',
+        client_secret: 'GOCSPX-imported-secret',
+      },
+    });
+    const file = new File([jsonPayload], 'client_secret_demo.json', { type: 'application/json' });
+    await user.upload(fileInput, file);
+
+    expect(
+      await within(dialog).findByText('Credenciais importadas do JSON! Clique em Salvar ou Conectar.'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Client ID do Google Cloud')).toHaveValue(
+      'imported-123.apps.googleusercontent.com',
+    );
+    expect(
+      within(dialog).getByLabelText('Client Secret do Google Cloud (obrigatório)'),
+    ).toHaveValue('GOCSPX-imported-secret');
+  });
+
+  it('exibe badge de cofre criptografado quando hasOauthClientSecret é true', async () => {
+    const user = userEvent.setup();
+    setupMockFetch({
+      accounts: [],
+      settings: makeSettings({
+        oauthClientId: 'saved-id.apps.googleusercontent.com',
+        hasOauthClientSecret: true,
+      }),
+    });
+
+    render(<App />);
+
+    await screen.findByText('Bem-vindo ao TuxDrive');
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /Conta Google Real/i }));
+
+    expect(within(dialog).getByText('Salvo no cofre criptografado ✓')).toBeInTheDocument();
+  });
 });

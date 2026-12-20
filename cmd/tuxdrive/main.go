@@ -178,7 +178,7 @@ func runAccounts(apiBase string, args []string) {
 			"provider":             "simulator",
 			"simulatorEmail":       *email,
 			"simulatorDisplayName": *name,
-			"localRootPath":        *root,
+			"localRootPath":        config.ExpandPath(*root),
 			"googleDocsMode":       *mode,
 		})
 		fmt.Println(string(body))
@@ -190,7 +190,7 @@ func runAccounts(apiBase string, args []string) {
 		_ = fs.Parse(rest)
 		body := mustReq(http.MethodPost, apiBase+"/api/v1/auth/start", map[string]any{
 			"provider":       "google",
-			"localRootPath":  *root,
+			"localRootPath":  config.ExpandPath(*root),
 			"googleDocsMode": *mode,
 			"openBrowser":    *openBrowser,
 		})
@@ -282,14 +282,48 @@ func runConfig(apiBase string, args []string) {
 	if args[0] == "set-oauth" {
 		fs := flag.NewFlagSet("set-oauth", flag.ExitOnError)
 		cid := fs.String("client-id", "", "Google Cloud OAuth2 Client ID")
-		csec := fs.String("client-secret", "", "Google Cloud OAuth2 Client Secret (opcional)")
+		csec := fs.String("client-secret", "", "Google Cloud OAuth2 Client Secret")
+		jsonFile := fs.String("json", "", "Arquivo JSON de credenciais OAuth baixado do Google Cloud Console")
 		_ = fs.Parse(args[1:])
-		if *cid == "" {
-			fatalf("Informe --client-id")
+
+		clientID := strings.TrimSpace(*cid)
+		clientSecret := strings.TrimSpace(*csec)
+		if *jsonFile != "" {
+			raw, err := os.ReadFile(config.ExpandPath(*jsonFile))
+			must(err)
+			var parsed struct {
+				Installed *struct {
+					ClientID     string `json:"client_id"`
+					ClientSecret string `json:"client_secret"`
+				} `json:"installed"`
+				Web *struct {
+					ClientID     string `json:"client_id"`
+					ClientSecret string `json:"client_secret"`
+				} `json:"web"`
+			}
+			must(json.Unmarshal(raw, &parsed))
+			if parsed.Installed != nil {
+				if clientID == "" {
+					clientID = strings.TrimSpace(parsed.Installed.ClientID)
+				}
+				if clientSecret == "" {
+					clientSecret = strings.TrimSpace(parsed.Installed.ClientSecret)
+				}
+			} else if parsed.Web != nil {
+				if clientID == "" {
+					clientID = strings.TrimSpace(parsed.Web.ClientID)
+				}
+				if clientSecret == "" {
+					clientSecret = strings.TrimSpace(parsed.Web.ClientSecret)
+				}
+			}
+		}
+		if clientID == "" || clientSecret == "" {
+			fatalf("Informe --client-id e --client-secret (ou --json <arquivo.json>)")
 		}
 		fmt.Println(string(mustReq(http.MethodPut, apiBase+"/api/v1/settings", map[string]any{
-			"oauthClientId":     *cid,
-			"oauthClientSecret": *csec,
+			"oauthClientId":     clientID,
+			"oauthClientSecret": clientSecret,
 		})))
 		return
 	}
@@ -300,8 +334,7 @@ func runFileInfo(apiBase string, args []string) {
 	if len(args) < 1 {
 		fatalf("Uso: tuxdrive file-info <caminho>")
 	}
-	abs, err := filepath.Abs(args[0])
-	must(err)
+	abs := config.ExpandPath(args[0])
 	u := apiBase + "/api/v1/files/lookup?path=" + url.QueryEscape(abs)
 	fmt.Println(string(mustReq(http.MethodGet, u, nil)))
 }
@@ -310,8 +343,7 @@ func runShareLink(apiBase string, args []string) {
 	if len(args) < 1 {
 		fatalf("Uso: tuxdrive share-link <caminho>")
 	}
-	abs, err := filepath.Abs(args[0])
-	must(err)
+	abs := config.ExpandPath(args[0])
 	u := apiBase + "/api/v1/files/lookup?path=" + url.QueryEscape(abs)
 	raw := mustReq(http.MethodGet, u, nil)
 	var res struct {
@@ -334,8 +366,7 @@ func runOpenWeb(apiBase string, args []string) {
 		must(desktop.OpenURL(target))
 		return
 	}
-	abs, err := filepath.Abs(target)
-	must(err)
+	abs := config.ExpandPath(target)
 
 	ext := strings.ToLower(filepath.Ext(abs))
 	if ext == ".gdoc" || ext == ".gsheet" || ext == ".gslides" {

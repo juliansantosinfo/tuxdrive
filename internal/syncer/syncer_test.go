@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,5 +240,101 @@ func TestSelectiveSyncAndMassDeleteCircuitBreaker(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, SectionMyDrive, "Lote", "arquivo_01.txt")); err != nil {
 		t.Fatalf("expected restored file: %v", err)
+	}
+}
+
+func TestRealRootIDAndSharedWithMeExternalParent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	vault, err := crypto.OpenVault(filepath.Join(tmp, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const opaqueRoot = "0AIRealRootXYZ123"
+	mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/drive/v3/files/root":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       opaqueRoot,
+				"name":     "My Drive",
+				"mimeType": drive.MimeFolder,
+			})
+		case "/drive/v3/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{
+						"id":          "f_mydrive_1",
+						"name":        "contrato.txt",
+						"mimeType":    "text/plain",
+						"parents":     []string{opaqueRoot},
+						"md5Checksum": "d41d8cd98f00b204e9800998ecf8427e",
+						"size":        "0",
+						"version":     "1",
+					},
+					{
+						"id":               "f_shared_1",
+						"name":             "compartilhado.txt",
+						"mimeType":         "text/plain",
+						"parents":          []string{"external_owner_folder_id"},
+						"sharedWithMeTime": "2026-12-20T00:00:00Z",
+						"md5Checksum":      "d41d8cd98f00b204e9800998ecf8427e",
+						"size":             "0",
+						"version":          "1",
+					},
+				},
+			})
+		case "/drive/v3/drives":
+			_ = json.NewEncoder(w).Encode(map[string]any{"drives": []any{}})
+		case "/drive/v3/about":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":         map[string]any{"emailAddress": "real@gmail.com"},
+				"storageQuota": map[string]any{"usage": "0", "limit": "1000"},
+			})
+		case "/drive/v3/changes/startPageToken":
+			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "1"})
+		default:
+			if strings.HasPrefix(r.URL.Path, "/drive/v3/files/") && r.URL.Query().Get("alt") == "media" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockDrive.Close()
+
+	eng := NewEngine(st, vault, nil)
+	rootDir := filepath.Join(tmp, "real_root")
+	acc := store.Account{
+		ID:               "acc_real",
+		Email:            "real@gmail.com",
+		DisplayName:      "Real User",
+		Provider:         "google",
+		APIBaseURL:       mockDrive.URL + "/drive/v3",
+		LocalRootPath:    rootDir,
+		Status:           "active",
+		GoogleDocsMode:   "shortcut",
+		SyncMyDrive:      true,
+		SyncSharedWithMe: true,
+		SyncSharedDrives: true,
+	}
+	tokRaw, _ := json.Marshal(map[string]any{"access_token": "tok", "token_type": "Bearer"})
+	acc.TokenCiphertext, _ = vault.Encrypt(tokRaw)
+	if err := st.CreateAccount(acc); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("SyncAccount with opaque root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, SectionMyDrive, "contrato.txt")); err != nil {
+		t.Fatalf("expected contrato.txt under Meu Drive via opaque root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, SectionSharedWithMe, "compartilhado.txt")); err != nil {
+		t.Fatalf("expected compartilhado.txt under Compartilhados comigo: %v", err)
 	}
 }

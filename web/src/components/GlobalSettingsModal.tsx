@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
-import { Loader2, Save } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { Loader2, Save, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type { GlobalSettings } from '../types/api';
+import { parseGoogleCredentialsJson, readFileAsText } from '../utils/googleCredentials';
 import { IgnorePresetsEditor } from './IgnorePresetsEditor';
 import { Modal } from './Modal';
 
@@ -28,6 +29,8 @@ export function GlobalSettingsModal({
   const [globalIgnorePatterns, setGlobalIgnorePatterns] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [importFeedback, setImportFeedback] = useState('');
+  const jsonInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open || !settings) return;
@@ -40,7 +43,26 @@ export function GlobalSettingsModal({
     setDesktopNotifications(settings.desktopNotifications);
     setGlobalIgnorePatterns(settings.globalIgnorePatterns);
     setError('');
+    setImportFeedback('');
   }, [open, settings]);
+
+  const handleImportJson = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setImportFeedback('');
+    try {
+      const text = await readFileAsText(file);
+      const creds = parseGoogleCredentialsJson(text);
+      setOauthClientId(creds.clientId);
+      setOauthClientSecret(creds.clientSecret);
+      setImportFeedback('Credenciais importadas do JSON! Clique em Salvar Configurações.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao ler o arquivo JSON do Google Cloud.');
+    } finally {
+      e.target.value = '';
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -143,8 +165,28 @@ export function GlobalSettingsModal({
         </label>
 
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/40">
-          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Credencial Google OAuth2
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Credencial Google OAuth2
+            </div>
+            <div>
+              <input
+                ref={jsonInputRef}
+                type="file"
+                accept=".json,application/json"
+                aria-label="Importar JSON do Google Cloud"
+                onChange={handleImportJson}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => jsonInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 dark:border-blue-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-blue-950/50"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Importar JSON do Google Cloud
+              </button>
+            </div>
           </div>
           <div>
             <label htmlFor="gs-client-id" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -162,10 +204,10 @@ export function GlobalSettingsModal({
           <div>
             <div className="flex items-center justify-between">
               <label htmlFor="gs-client-secret" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                OAuth Client Secret (opcional)
+                OAuth Client Secret (GOCSPX-... - obrigatório para Google Cloud)
               </label>
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Status: {settings?.hasOauthClientSecret ? 'Configurado' : 'Não configurado'}
+                Status: {settings?.hasOauthClientSecret ? 'Salvo no cofre criptografado ✓' : 'Não configurado'}
               </span>
             </div>
             <input
@@ -173,10 +215,22 @@ export function GlobalSettingsModal({
               type="password"
               value={oauthClientSecret}
               onChange={(e) => setOauthClientSecret(e.target.value)}
-              placeholder={settings?.hasOauthClientSecret ? 'Deixe vazio para manter o atual' : 'Opcional'}
+              placeholder={
+                settings?.hasOauthClientSecret
+                  ? 'Já configurado no cofre (digite apenas se quiser substituir)'
+                  : 'GOCSPX-...'
+              }
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
             />
           </div>
+          {importFeedback && (
+            <div
+              role="status"
+              className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
+            >
+              {importFeedback}
+            </div>
+          )}
         </div>
 
         <IgnorePresetsEditor

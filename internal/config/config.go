@@ -7,11 +7,32 @@ import (
 )
 
 const (
-	Version            = "1.0.0"
+	Version            = "1.0.1"
 	DefaultListenAddr  = "127.0.0.1:8384"
 	DefaultSimAddr     = "127.0.0.1:8385"
-	DefaultUserAgent   = "TuxDrive/1.0.0 (Linux)"
+	DefaultUserAgent   = "TuxDrive/1.0.1 (Linux)"
 )
+
+// ExpandPath expands leading "~" or "~/" to the user's home directory and cleans the path.
+func ExpandPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				p = home
+			} else {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
 
 // Paths holds the resolved XDG configuration and data directories.
 type Paths struct {

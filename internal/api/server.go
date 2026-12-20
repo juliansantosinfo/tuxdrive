@@ -36,13 +36,16 @@ type AuthSession struct {
 
 // Server exposes the TuxDrive REST + SSE API and serves the embedded/external Web UI.
 type Server struct {
-	Engine     *syncer.Engine
-	Paths      config.Paths
-	StartedAt  time.Time
-	WebDir     string
-	mu         sync.Mutex
-	sessions   map[string]*AuthSession
-	authCancel map[string]context.CancelFunc
+	Engine           *syncer.Engine
+	Paths            config.Paths
+	StartedAt        time.Time
+	WebDir           string
+	OAuthAuthURL     string
+	OAuthTokenURL    string
+	OAuthUserInfoURL string
+	mu               sync.Mutex
+	sessions         map[string]*AuthSession
+	authCancel       map[string]context.CancelFunc
 }
 
 func NewServer(engine *syncer.Engine, paths config.Paths, webDir string) *Server {
@@ -163,7 +166,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"daemonState":      s.Engine.DaemonState(),
 		"simulatorRunning": simRunning,
 		"simulatorUrl":     simURL,
-		"oauthConfigured":  strings.TrimSpace(settings.OAuthClientID) != "",
+		"oauthConfigured":  strings.TrimSpace(settings.OAuthClientID) != "" && settings.HasOAuthClientSecret,
 		"summary":          sum,
 	})
 }
@@ -181,6 +184,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			OAuthClientID          *string `json:"oauthClientId"`
 			OAuthClientSecret      *string `json:"oauthClientSecret"`
+			ClearOAuthClientSecret bool    `json:"clearOauthClientSecret"`
 			SyncIntervalSeconds    *int    `json:"syncIntervalSeconds"`
 			MaxConcurrentTransfers *int    `json:"maxConcurrentTransfers"`
 			MassDeleteThreshold    *int    `json:"massDeleteThreshold"`
@@ -195,11 +199,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.OAuthClientID != nil {
 			_ = s.Engine.Store.SetSetting("oauth_client_id", strings.TrimSpace(*req.OAuthClientID))
 		}
-		if req.OAuthClientSecret != nil {
+		if req.ClearOAuthClientSecret {
+			_ = s.Engine.Store.SetSetting("oauth_client_secret_enc", "")
+		} else if req.OAuthClientSecret != nil {
 			sec := strings.TrimSpace(*req.OAuthClientSecret)
-			if sec == "" {
-				_ = s.Engine.Store.SetSetting("oauth_client_secret_enc", "")
-			} else {
+			if sec != "" {
 				enc, err := s.Engine.Vault.Encrypt([]byte(sec))
 				if err != nil {
 					writeError(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Falha ao criptografar client secret.")
@@ -248,11 +252,24 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		GoogleDocsMode       string `json:"googleDocsMode"`
 		SimulatorEmail       string `json:"simulatorEmail"`
 		SimulatorDisplayName string `json:"simulatorDisplayName"`
+		OAuthClientID        string `json:"oauthClientId"`
+		OAuthClientSecret    string `json:"oauthClientSecret"`
 		OpenBrowser          bool   `json:"openBrowser"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "JSON inválido.")
 		return
+	}
+	if cid := strings.TrimSpace(req.OAuthClientID); cid != "" {
+		_ = s.Engine.Store.SetSetting("oauth_client_id", cid)
+	}
+	if csec := strings.TrimSpace(req.OAuthClientSecret); csec != "" {
+		enc, err := s.Engine.Vault.Encrypt([]byte(csec))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Falha ao criptografar client secret.")
+			return
+		}
+		_ = s.Engine.Store.SetSetting("oauth_client_secret_enc", enc)
 	}
 	if req.Provider == "" {
 		req.Provider = "simulator"
@@ -270,7 +287,7 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		if disp == "" {
 			disp = strings.Split(email, "@")[0]
 		}
-		localRoot := strings.TrimSpace(req.LocalRootPath)
+		localRoot := config.ExpandPath(req.LocalRootPath)
 		if localRoot == "" {
 			localRoot = filepath.Join(s.Paths.DefaultSyncRoot, strings.Split(email, "@")[0])
 		}
@@ -350,8 +367,12 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	var clientSecret string
 	if secretEnc != "" {
 		if b, decErr := s.Engine.Vault.Decrypt(secretEnc); decErr == nil {
-			clientSecret = string(b)
+			clientSecret = strings.TrimSpace(string(b))
 		}
+	}
+	if clientSecret == "" {
+		writeError(w, http.StatusBadRequest, "MISSING_CLIENT_SECRET", "O Google Cloud exige também o Client Secret (GOCSPX-...) da sua credencial Desktop App. Cole o Client Secret ou importe o arquivo JSON baixado do Google Cloud Console.")
+		return
 	}
 
 	pkce, err := auth.GeneratePKCE()
@@ -364,87 +385,88 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "STATE_ERROR", err.Error())
 		return
 	}
-	ll, err := auth.StartLoopback(state)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "LOOPBACK_ERROR", err.Error())
-		return
-	}
 
-	authURL := auth.BuildAuthURL("", settings.OAuthClientID, ll.CallbackURL, state, pkce.Challenge)
 	sessID := "auth_" + uuid.NewString()[:8]
 	sess := &AuthSession{
 		SessionID: sessID,
 		Status:    "pending_browser",
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	s.mu.Lock()
 	s.sessions[sessID] = sess
 	s.authCancel[sessID] = cancel
 	s.mu.Unlock()
 
-	if req.OpenBrowser {
-		_ = desktop.OpenURL(authURL)
-	}
-
-	go func() {
-		defer cancel()
-		cb, err := ll.Wait(ctx)
+	var callbackURL string
+	ll, err := auth.StartLoopback(state, func(cbCtx context.Context, code string) (string, error) {
+		tok, err := auth.ExchangeCode(cbCtx, s.OAuthTokenURL, settings.OAuthClientID, clientSecret, code, callbackURL, pkce.Verifier)
 		if err != nil {
 			s.setSessionFailed(sessID, err.Error())
-			return
+			return "", err
 		}
-		if cb.Err != "" {
-			s.setSessionFailed(sessID, cb.Err)
-			return
-		}
-		tok, err := auth.ExchangeCode(ctx, "", settings.OAuthClientID, clientSecret, cb.Code, ll.CallbackURL, pkce.Verifier)
-		if err != nil {
-			s.setSessionFailed(sessID, err.Error())
-			return
-		}
-		info, err := auth.FetchUserInfo(ctx, "", tok.AccessToken)
+		info, err := auth.FetchUserInfo(cbCtx, s.OAuthUserInfoURL, tok.AccessToken)
 		if err != nil || info.Email == "" {
-			s.setSessionFailed(sessID, "Não foi possível obter perfil da conta Google.")
-			return
-		}
-		localRoot := strings.TrimSpace(req.LocalRootPath)
-		if localRoot == "" {
-			localRoot = filepath.Join(s.Paths.DefaultSyncRoot, strings.Split(info.Email, "@")[0])
+			msg := "Não foi possível obter perfil da conta Google."
+			if err != nil {
+				msg = err.Error()
+			}
+			s.setSessionFailed(sessID, msg)
+			return "", errors.New(msg)
 		}
 		tokRaw, _ := json.Marshal(tok)
 		encTok, err := s.Engine.Vault.Encrypt(tokRaw)
 		if err != nil {
 			s.setSessionFailed(sessID, err.Error())
-			return
+			return "", err
 		}
-		acc := store.Account{
-			ID:               "acc_" + uuid.NewString()[:8],
-			Email:            info.Email,
-			DisplayName:      info.Name,
-			AvatarURL:        info.Picture,
-			Provider:         "google",
-			APIBaseURL:       drive.DefaultGoogleAPIBase,
-			LocalRootPath:    localRoot,
-			Status:           "active",
-			GoogleDocsMode:   req.GoogleDocsMode,
-			SyncMyDrive:      true,
-			SyncSharedWithMe: true,
-			SyncSharedDrives: true,
-			TokenCiphertext:  encTok,
+
+		dispName := info.Name
+		if dispName == "" {
+			dispName = info.Email
 		}
-		if acc.DisplayName == "" {
-			acc.DisplayName = info.Email
+
+		var created store.Account
+		if existing, findErr := s.Engine.Store.GetAccountByEmail(info.Email); findErr == nil {
+			if err := s.Engine.Store.UpdateAccountReconnect(existing.ID, dispName, info.Picture, req.GoogleDocsMode, encTok); err != nil {
+				s.setSessionFailed(sessID, err.Error())
+				return "", err
+			}
+			created, _ = s.Engine.Store.GetAccount(existing.ID)
+			if err := s.Engine.EnsureAccountDirs(created); err != nil {
+				s.setSessionFailed(sessID, err.Error())
+				return "", err
+			}
+		} else {
+			localRoot := config.ExpandPath(req.LocalRootPath)
+			if localRoot == "" {
+				localRoot = filepath.Join(s.Paths.DefaultSyncRoot, strings.Split(info.Email, "@")[0])
+			}
+			acc := store.Account{
+				ID:               "acc_" + uuid.NewString()[:8],
+				Email:            info.Email,
+				DisplayName:      dispName,
+				AvatarURL:        info.Picture,
+				Provider:         "google",
+				APIBaseURL:       drive.DefaultGoogleAPIBase,
+				LocalRootPath:    localRoot,
+				Status:           "active",
+				GoogleDocsMode:   req.GoogleDocsMode,
+				SyncMyDrive:      true,
+				SyncSharedWithMe: true,
+				SyncSharedDrives: true,
+				TokenCiphertext:  encTok,
+			}
+			if err := s.Engine.EnsureAccountDirs(acc); err != nil {
+				s.setSessionFailed(sessID, err.Error())
+				return "", err
+			}
+			if err := s.Engine.Store.CreateAccount(acc); err != nil {
+				s.setSessionFailed(sessID, err.Error())
+				return "", err
+			}
+			created, _ = s.Engine.Store.GetAccount(acc.ID)
 		}
-		if err := s.Engine.EnsureAccountDirs(acc); err != nil {
-			s.setSessionFailed(sessID, err.Error())
-			return
-		}
-		if err := s.Engine.Store.CreateAccount(acc); err != nil {
-			s.setSessionFailed(sessID, err.Error())
-			return
-		}
-		created, _ := s.Engine.Store.GetAccount(acc.ID)
+
 		_, _ = s.Engine.Store.AddActivity(store.ActivityEntry{
 			AccountID: created.ID,
 			Action:    "account_connected",
@@ -462,6 +484,31 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 			cur.Account = &created
 		}
 		s.mu.Unlock()
+		return created.Email, nil
+	})
+	if err != nil {
+		cancel()
+		writeError(w, http.StatusInternalServerError, "LOOPBACK_ERROR", err.Error())
+		return
+	}
+	callbackURL = ll.CallbackURL
+
+	authURL := auth.BuildAuthURL(s.OAuthAuthURL, settings.OAuthClientID, ll.CallbackURL, state, pkce.Challenge)
+
+	if req.OpenBrowser {
+		_ = desktop.OpenURL(authURL)
+	}
+
+	go func() {
+		defer cancel()
+		cb, err := ll.Wait(ctx)
+		if err != nil {
+			s.setSessionFailed(sessID, err.Error())
+			return
+		}
+		if cb.Err != "" {
+			s.setSessionFailed(sessID, cb.Err)
+		}
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -34,6 +34,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 }
 ```
 - `daemonState`: `"idle" | "syncing" | "paused" | "attention_required"`
+- `oauthConfigured`: `true` somente quando **ambos** `oauthClientId` e `oauthClientSecret` estiverem configurados (exigência obrigatória do Google Cloud OAuth2 Desktop/Web).
 
 ---
 
@@ -83,15 +84,20 @@ Inicia fluxo OAuth 2.0 PKCE (`S256`) abrindo listener loopback temporário para 
 ```json
 {
   "provider": "google",
-  "localRootPath": "/var/lib/openbot/TuxDrive/pessoal",
+  "localRootPath": "~/TuxDrive/pessoal",
   "googleDocsMode": "shortcut",
+  "oauthClientId": "",
+  "oauthClientSecret": "",
   "simulatorEmail": "",
   "simulatorDisplayName": "",
   "openBrowser": false
 }
 ```
+- `localRootPath`: aceita `~/` (expandido no backend para o diretório `$HOME` real do usuário).
+- `oauthClientId` / `oauthClientSecret`: opcionais inline; quando enviados não-vazios, o backend salva automaticamente em `app_settings` (criptografando o secret) antes de validar e iniciar o fluxo OAuth.
 - `provider`: `"google" | "simulator"`
-  - Se `"google"` e `oauthClientId` estiver vazio em `settings`, retorna `400 Bad Request` (`{"error": {"code": "MISSING_CLIENT_ID", "message": "Configure o Client ID OAuth2 do Google Cloud antes de conectar uma conta Google real."}}`).
+  - Se `"google"` e `oauthClientId` estiver vazio, retorna `400 Bad Request` (`{"error": {"code": "MISSING_CLIENT_ID", "message": "Configure o Client ID OAuth2 do Google Cloud antes de conectar uma conta Google real."}}`).
+  - Se `"google"` e `oauthClientSecret` não estiver salvo nem enviado, retorna `400 Bad Request` (`{"error": {"code": "MISSING_CLIENT_SECRET", "message": "O Google Cloud exige também o Client Secret (GOCSPX-...) da sua credencial Desktop App. Cole o Client Secret ou importe o arquivo JSON baixado do Google Cloud Console."}}`).
   - Se `"simulator"`, conecta imediatamente uma conta no Simulador Local Drive v3 (usando `simulatorEmail` ex.: `"julian@simulador.local"` e `simulatorDisplayName` ex.: `"Julian Workspace"`), cria a estrutura inicial local (`Meu Drive`, `Compartilhados comigo`, `Drives Compartilhados`) e já retorna `status: "completed"` com `account` criado!
 
 **Response `200 OK` (quando `provider = "google"` aguardando navegador):**

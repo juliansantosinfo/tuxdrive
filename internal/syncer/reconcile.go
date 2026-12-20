@@ -417,6 +417,14 @@ func (e *Engine) buildRemoteSnapshot(ctx context.Context, client drive.Client, a
 		byID[f.ID] = f
 	}
 
+	realRootID := ""
+	if rootMeta, err := client.GetFileMeta(ctx, "root"); err == nil && rootMeta.ID != "" {
+		realRootID = rootMeta.ID
+	}
+	isRootParent := func(pid string) bool {
+		return pid == "root" || (realRootID != "" && pid == realRootID)
+	}
+
 	var sharedDrives []drive.SharedDrive
 	driveNames := make(map[string]string)
 	if acc.SyncSharedDrives {
@@ -471,16 +479,24 @@ func (e *Engine) buildRemoteSnapshot(ctx context.Context, client drive.Client, a
 			return "", "", "", false
 		}
 
-		// Shared With Me root item
-		if f.SharedWithMe && len(f.Parents) == 0 {
-			if !acc.SyncSharedWithMe {
-				return "", "", "", false
+		// Shared With Me root item (no parents, or parent is external owner's folder not in byID and not root)
+		if f.SharedWithMe {
+			isTopShared := len(f.Parents) == 0
+			if !isTopShared && !isRootParent(f.Parents[0]) {
+				if _, parentInTree := byID[f.Parents[0]]; !parentInTree {
+					isTopShared = true
+				}
 			}
-			return "shared_with_me", "", filepath.ToSlash(filepath.Join(SectionSharedWithMe, name)), true
+			if isTopShared {
+				if !acc.SyncSharedWithMe {
+					return "", "", "", false
+				}
+				return "shared_with_me", "", filepath.ToSlash(filepath.Join(SectionSharedWithMe, name)), true
+			}
 		}
 
 		// My Drive root item
-		if len(f.Parents) > 0 && f.Parents[0] == "root" {
+		if len(f.Parents) > 0 && isRootParent(f.Parents[0]) {
 			if !acc.SyncMyDrive {
 				return "", "", "", false
 			}

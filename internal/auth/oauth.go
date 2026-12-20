@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -234,7 +235,8 @@ type CallbackResult struct {
 }
 
 // StartLoopback starts an ephemeral loopback HTTP listener for OAuth2 PKCE redirect.
-func StartLoopback(expectedState string) (*LoopbackListener, error) {
+// If onCode is non-nil, it executes synchronously inside /oauth/callback before writing the browser response.
+func StartLoopback(expectedState string, onCode func(ctx context.Context, code string) (string, error)) (*LoopbackListener, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen loopback: %w", err)
@@ -258,24 +260,40 @@ func StartLoopback(expectedState string) (*LoopbackListener, error) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if errParam != "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("<html><body><h2>Falha na autenticação TuxDrive</h2><p>Você pode fechar esta aba e voltar ao TuxDrive.</p></body></html>"))
+			_, _ = fmt.Fprintf(w, "<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Não foi possível concluir a conexão com o Google Drive</h2><p>%s</p></body></html>", html.EscapeString(errParam))
 			ll.deliver(CallbackResult{Err: errParam, State: state})
 			return
 		}
 		if expectedState != "" && state != expectedState {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("<html><body><h2>Estado OAuth inválido</h2><p>Tente iniciar o login novamente pelo TuxDrive.</p></body></html>"))
+			_, _ = w.Write([]byte("<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Estado OAuth inválido</h2><p>Tente iniciar o login novamente pelo TuxDrive.</p></body></html>"))
 			ll.deliver(CallbackResult{Err: "state_mismatch", State: state})
 			return
 		}
 		if code == "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("<html><body><h2>Código OAuth ausente</h2></body></html>"))
+			_, _ = w.Write([]byte("<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Código OAuth ausente</h2></body></html>"))
 			ll.deliver(CallbackResult{Err: "missing_code", State: state})
 			return
 		}
 
-		_, _ = w.Write([]byte("<html><body style='font-family:sans-serif;padding:2rem'><h2>Conta conectada ao TuxDrive!</h2><p>Autenticação concluída com sucesso. Você já pode fechar esta aba.</p></body></html>"))
+		email := ""
+		if onCode != nil {
+			var cbErr error
+			email, cbErr = onCode(r.Context(), code)
+			if cbErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, "<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Não foi possível concluir a conexão com o Google Drive</h2><pre style='background:#f1f5f9;padding:1rem;border-radius:8px;white-space:pre-wrap'>%s</pre></body></html>", html.EscapeString(cbErr.Error()))
+				ll.deliver(CallbackResult{Err: cbErr.Error(), State: state})
+				return
+			}
+		}
+
+		label := "Conta conectada ao TuxDrive!"
+		if email != "" {
+			label = fmt.Sprintf("Conta %s conectada ao TuxDrive!", html.EscapeString(email))
+		}
+		_, _ = fmt.Fprintf(w, "<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>%s</h2><p>Autenticação concluída com sucesso. Você já pode fechar esta aba.</p></body></html>", label)
 		ll.deliver(CallbackResult{Code: code, State: state})
 	})
 

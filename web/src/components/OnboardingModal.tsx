@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Check,
   Cloud,
@@ -8,9 +8,11 @@ import {
   FolderOpen,
   Loader2,
   ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type { Account, GlobalSettings, GoogleDocsMode } from '../types/api';
+import { parseGoogleCredentialsJson, readFileAsText } from '../utils/googleCredentials';
 import { Modal } from './Modal';
 
 interface OnboardingModalProps {
@@ -67,10 +69,11 @@ export function OnboardingModal({
   const [simName, setSimName] = useState('Julian Workspace');
   const [simEmail, setSimEmail] = useState('julian@simulador.local');
 
-  // Google BYO Client ID fields
+  // Google BYO Client ID + Secret fields
   const [clientId, setClientId] = useState(settings?.oauthClientId || '');
   const [clientSecret, setClientSecret] = useState('');
-  const [showSecretField, setShowSecretField] = useState(false);
+  const [importFeedback, setImportFeedback] = useState('');
+  const jsonInputRef = useRef<HTMLInputElement>(null);
 
   // OAuth flow state
   const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
@@ -90,6 +93,7 @@ export function OnboardingModal({
       setPendingSessionId(null);
       setAuthUrl('');
       setError('');
+      setImportFeedback('');
       setLoading(false);
     }
   }, [open]);
@@ -132,12 +136,37 @@ export function OnboardingModal({
   const handleSelectProvider = (next: 'google' | 'simulator') => {
     setProvider(next);
     setError('');
-    setLocalRootPath(next === 'simulator' ? '~/TuxDrive/julian' : '~/TuxDrive/pessoal');
+    setImportFeedback('');
+    setLocalRootPath(next === 'simulator' ? '~/TuxDrive/julian' : '~/TuxDrive/google');
+  };
+
+  const handleImportJson = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setImportFeedback('');
+    try {
+      const text = await readFileAsText(file);
+      const creds = parseGoogleCredentialsJson(text);
+      setClientId(creds.clientId);
+      setClientSecret(creds.clientSecret);
+      setImportFeedback('Credenciais importadas do JSON! Clique em Salvar ou Conectar.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao ler o arquivo JSON do Google Cloud.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleSaveClientId = async () => {
     if (!clientId.trim()) {
-      setError('Cole o Client ID do Google Cloud para continuar.');
+      setError('Informe o Client ID do Google Cloud (ou importe o arquivo JSON da credencial).');
+      return;
+    }
+    if (!clientSecret.trim() && !settings?.hasOauthClientSecret) {
+      setError(
+        'Informe o Client Secret (GOCSPX-...) da sua credencial Desktop App do Google Cloud (ou importe o arquivo JSON baixado do console).',
+      );
       return;
     }
     setLoading(true);
@@ -148,18 +177,32 @@ export function OnboardingModal({
         ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
       });
       onSettingsUpdated(updated);
+      setImportFeedback('Credenciais salvas no cofre criptografado.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Não foi possível salvar o Client ID.');
+      setError(err instanceof Error ? err.message : 'Não foi possível salvar as credenciais.');
     } finally {
       setLoading(false);
     }
   };
 
   const handleConnect = async () => {
-    setLoading(true);
     setError('');
+    if (provider === 'google') {
+      if (!clientId.trim()) {
+        setError('Informe o Client ID do Google Cloud (ou importe o arquivo JSON da credencial).');
+        return;
+      }
+      if (!clientSecret.trim() && !settings?.hasOauthClientSecret) {
+        setError(
+          'Informe o Client Secret (GOCSPX-...) da sua credencial Desktop App do Google Cloud (ou importe o arquivo JSON baixado do console).',
+        );
+        return;
+      }
+    }
+
+    setLoading(true);
     try {
-      if (provider === 'google' && !oauthConfigured && clientId.trim()) {
+      if (provider === 'google') {
         const updated = await api.updateSettings({
           oauthClientId: clientId.trim(),
           ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
@@ -171,12 +214,16 @@ export function OnboardingModal({
         provider,
         localRootPath: localRootPath.trim() || '~/TuxDrive/conta',
         googleDocsMode,
-        ...(provider === 'simulator'
+        ...(provider === 'google'
           ? {
+              oauthClientId: clientId.trim(),
+              ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
+              openBrowser: true,
+            }
+          : {
               simulatorEmail: simEmail.trim() || 'julian@simulador.local',
               simulatorDisplayName: simName.trim() || 'Julian Workspace',
-            }
-          : { openBrowser: true }),
+            }),
       });
 
       if (res.status === 'completed' && res.account) {
@@ -192,7 +239,10 @@ export function OnboardingModal({
       }
     } catch (err) {
       setLoading(false);
-      if (err instanceof ApiError && err.code === 'MISSING_CLIENT_ID') {
+      if (
+        err instanceof ApiError &&
+        (err.code === 'MISSING_CLIENT_ID' || err.code === 'MISSING_CLIENT_SECRET')
+      ) {
         setError(err.message);
       } else {
         setError(err instanceof Error ? err.message : 'Erro ao iniciar conexão da conta.');
@@ -261,32 +311,81 @@ export function OnboardingModal({
           </button>
         </div>
 
-        {/* Google BYO Client ID Guide */}
+        {/* Google BYO Client ID + Secret Guide */}
         {provider === 'google' && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              Chave gratuita de acesso do Google (evita bloqueio 429)
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                Chave gratuita de acesso do Google (evita bloqueio 429)
+              </div>
+              <div>
+                <input
+                  ref={jsonInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  aria-label="Importar JSON do Google Cloud"
+                  onChange={handleImportJson}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => jsonInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 dark:border-blue-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-blue-950/50"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  Importar JSON do Google Cloud
+                </button>
+              </div>
             </div>
+
             {needsClientIdSetup && (
               <ol className="mt-2 list-decimal space-y-1 pl-5 text-xs text-slate-700 dark:text-slate-300">
                 <li>Acesse o Google Cloud Console e ative a API do Google Drive.</li>
-                <li>Crie uma credencial do tipo <strong>App para computador (Desktop app)</strong> e copie o Client ID.</li>
-                <li>Cole abaixo para conectar com segurança.</li>
+                <li>
+                  Crie uma credencial <strong>App para computador (Desktop app)</strong> e importe o JSON baixado (ou cole Client ID + Client Secret <code>GOCSPX-...</code>).
+                </li>
+                <li>Clique em Conectar com Google para autorizar sua conta com segurança.</li>
               </ol>
             )}
-            <div className="mt-3 space-y-2.5">
+
+            <div className="mt-3 space-y-3">
               <div>
                 <label htmlFor="onboarding-client-id" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Client ID do Google Cloud
                 </label>
+                <input
+                  id="onboarding-client-id"
+                  type="text"
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  placeholder="123456-abc.apps.googleusercontent.com"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="onboarding-client-secret" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Client Secret do Google Cloud (obrigatório)
+                  </label>
+                  {settings?.hasOauthClientSecret && !clientSecret && (
+                    <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">
+                      Salvo no cofre criptografado ✓
+                    </span>
+                  )}
+                </div>
                 <div className="mt-1 flex gap-2">
                   <input
-                    id="onboarding-client-id"
-                    type="text"
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                    placeholder="123456-abc.apps.googleusercontent.com"
+                    id="onboarding-client-secret"
+                    type="password"
+                    value={clientSecret}
+                    onChange={(e) => setClientSecret(e.target.value)}
+                    placeholder={
+                      settings?.hasOauthClientSecret
+                        ? 'Já configurado no cofre (digite apenas se quiser substituir)'
+                        : 'GOCSPX-...'
+                    }
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
                   />
                   <button
@@ -300,27 +399,12 @@ export function OnboardingModal({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowSecretField((v) => !v)}
-                className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                {showSecretField ? 'Ocultar Client Secret opcional' : 'Meu projeto exige Client Secret (opcional)'}
-              </button>
-
-              {showSecretField && (
-                <div>
-                  <label htmlFor="onboarding-client-secret" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Client Secret (opcional)
-                  </label>
-                  <input
-                    id="onboarding-client-secret"
-                    type="password"
-                    value={clientSecret}
-                    onChange={(e) => setClientSecret(e.target.value)}
-                    placeholder="Opcional"
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
-                  />
+              {importFeedback && (
+                <div
+                  role="status"
+                  className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
+                >
+                  {importFeedback}
                 </div>
               )}
             </div>

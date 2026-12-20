@@ -502,6 +502,14 @@ func (s *Simulator) handleFilesByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fileID := strings.TrimSuffix(trimmed, "/")
+	if fileID == "root" && r.Method == http.MethodGet {
+		writeSimJSON(w, http.StatusOK, map[string]any{
+			"id":       "root",
+			"name":     "My Drive",
+			"mimeType": MimeFolder,
+		})
+		return
+	}
 
 	s.mu.Lock()
 	acc := s.accountFromReq(r)

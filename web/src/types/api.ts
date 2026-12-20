@@ -97,6 +97,8 @@ export interface AuthStartRequest {
   provider: 'google' | 'simulator';
   localRootPath: string;
   googleDocsMode: GoogleDocsMode;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
   simulatorEmail?: string;
   simulatorDisplayName?: string;
   openBrowser?: boolean;

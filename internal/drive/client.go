@@ -343,8 +343,10 @@ func (c *HTTPClient) CreateFolder(ctx context.Context, name, parentID, driveID s
 	}
 	if parentID != "" {
 		meta["parents"] = []string{parentID}
+	} else if driveID != "" {
+		meta["parents"] = []string{driveID}
 	}
-	if driveID != "" {
+	if driveID != "" && !strings.Contains(c.apiBase, "googleapis.com") {
 		meta["driveId"] = driveID
 	}
 	payload, _ := json.Marshal(meta)
@@ -384,8 +386,10 @@ func (c *HTTPClient) UploadNewFile(ctx context.Context, name, parentID, driveID,
 	}
 	if parentID != "" {
 		meta["parents"] = []string{parentID}
+	} else if driveID != "" {
+		meta["parents"] = []string{driveID}
 	}
-	if driveID != "" {
+	if driveID != "" && !strings.Contains(c.apiBase, "googleapis.com") {
 		meta["driveId"] = driveID
 	}
 	u := fmt.Sprintf("%s/files?uploadType=multipart&supportsAllDrives=true&fields=%s", c.uploadBase, url.QueryEscape(defaultFileFields))

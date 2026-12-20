@@ -251,6 +251,18 @@ func (s *Store) UpdateAccountToken(id, tokenCiphertext string) error {
 	return err
 }
 
+func (s *Store) UpdateAccountReconnect(id, displayName, avatarURL, googleDocsMode, tokenCiphertext string) error {
+	_, err := s.db.Exec(`
+		UPDATE accounts SET
+			display_name = ?, avatar_url = ?, google_docs_mode = ?, token_ciphertext = ?,
+			status = 'active', last_error = '',
+			updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+		WHERE id = ?`,
+		displayName, avatarURL, googleDocsMode, tokenCiphertext, id,
+	)
+	return err
+}
+
 func (s *Store) UpdateAccountSyncMeta(id, startPageToken string, quotaUsed, quotaTotal int64, lastSyncedAt string) error {
 	_, err := s.db.Exec(`
 		UPDATE accounts SET
