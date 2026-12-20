@@ -17,12 +17,14 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 **Response `200 OK`:**
 ```json
 {
-  "version": "1.0.0",
+  "version": "1.2.0",
   "uptimeSeconds": 342,
   "daemonState": "idle",
   "simulatorRunning": true,
   "simulatorUrl": "http://127.0.0.1:8385",
   "oauthConfigured": true,
+  "builtinOauthAvailable": false,
+  "oauthSource": "custom",
   "summary": {
     "totalAccounts": 2,
     "activeAccounts": 2,
@@ -34,7 +36,9 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 }
 ```
 - `daemonState`: `"idle" | "syncing" | "paused" | "attention_required"`
-- `oauthConfigured`: `true` somente quando **ambos** `oauthClientId` e `oauthClientSecret` estiverem configurados (exigência obrigatória do Google Cloud OAuth2 Desktop/Web).
+- `oauthSource`: `"custom"` (usuário configurou Client ID + Secret próprios) | `"builtin"` (binário compilado com credencial oficial via `-ldflags`) | `"none"` (nenhum par completo disponível).
+- `oauthConfigured`: `true` quando `oauthSource != "none"`.
+- `builtinOauthAvailable`: `true` quando o binário foi compilado com `BuiltinOAuthClientID` e `BuiltinOAuthClientSecret` via `-ldflags`.
 
 ---
 
@@ -46,6 +50,8 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
 {
   "oauthClientId": "123456-abc.apps.googleusercontent.com",
   "hasOauthClientSecret": true,
+  "builtinOauthAvailable": false,
+  "oauthSource": "custom",
   "remoteAccessEnabled": false,
   "listenAddr": "127.0.0.1:8384",
   "remoteAllowedHosts": "",
@@ -58,7 +64,7 @@ Retorna estado global do daemon, resumo agregado de todas as contas e contadores
   "globalIgnorePatterns": ".tuxdrive/**\n*.swp\n*~\n.DS_Store\nThumbs.db"
 }
 ```
-*(Nota de segurança: `oauthClientSecret` e `remotePassword` nunca são retornados em leitura, apenas os booleanos `hasOauthClientSecret` e `hasRemotePassword`.)*
+*(Nota de segurança: `oauthClientSecret`, `BuiltinOAuthClientSecret` e `remotePassword` nunca são retornados em leitura, apenas os booleanos `hasOauthClientSecret`, `builtinOauthAvailable`, `oauthSource` e `hasRemotePassword`.)*
 
 ### `PUT /api/v1/settings`
 Atualiza parcialmente ou integralmente as configurações globais.

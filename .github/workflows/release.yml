@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build and test web frontend
+        run: cd web && npm ci && npm test && npm run build
+
+      - name: Run Go tests with race detector
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Embed web assets and build binary and .deb package
+        env:
+          TUXDRIVE_OAUTH_CLIENT_ID: ${{ secrets.TUXDRIVE_OAUTH_CLIENT_ID }}
+          TUXDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.TUXDRIVE_OAUTH_CLIENT_SECRET }}
+        run: make embed-web package-deb
+
+      - name: Verify checksums and Debian package metadata
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          dpkg-deb --info dist/tuxdrive_*_amd64.deb
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/tuxdrive
+            dist/tuxdrive_*_amd64.deb
+            dist/SHA256SUMS

@@ -581,7 +581,14 @@ export function App() {
           setOnboardingOpen(false);
           setReconnectAccount(null);
         }}
-        oauthConfigured={Boolean(status?.oauthConfigured)}
+        oauthConfigured={Boolean(
+          status?.oauthConfigured ||
+            settings?.oauthSource === 'builtin' ||
+            (settings?.oauthClientId && settings?.hasOauthClientSecret),
+        )}
+        builtinOauthAvailable={Boolean(
+          status?.builtinOauthAvailable ?? settings?.builtinOauthAvailable,
+        )}
         settings={settings}
         reconnectAccount={reconnectAccount}
         onConnected={async (account) => {
@@ -597,7 +604,13 @@ export function App() {
             prev
               ? {
                   ...prev,
-                  oauthConfigured: Boolean(updated.oauthClientId && updated.hasOauthClientSecret),
+                  oauthConfigured: Boolean(
+                    updated.oauthSource === 'builtin' ||
+                      (updated.oauthClientId && updated.hasOauthClientSecret),
+                  ),
+                  oauthSource: updated.oauthSource ?? prev.oauthSource,
+                  builtinOauthAvailable:
+                    updated.builtinOauthAvailable ?? prev.builtinOauthAvailable,
                 }
               : prev,
           );
@@ -615,7 +628,13 @@ export function App() {
             prev
               ? {
                   ...prev,
-                  oauthConfigured: Boolean(updated.oauthClientId && updated.hasOauthClientSecret),
+                  oauthConfigured: Boolean(
+                    updated.oauthSource === 'builtin' ||
+                      (updated.oauthClientId && updated.hasOauthClientSecret),
+                  ),
+                  oauthSource: updated.oauthSource ?? prev.oauthSource,
+                  builtinOauthAvailable:
+                    updated.builtinOauthAvailable ?? prev.builtinOauthAvailable,
                 }
               : prev,
           );

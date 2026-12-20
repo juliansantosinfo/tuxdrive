@@ -1,7 +1,15 @@
 export PATH := /var/lib/openbot/OpenBot/Shared/toolchains/go/bin:/var/lib/openbot/OpenBot/Shared/toolchains/node/bin:$(PATH)
 
 BINARY := dist/tuxdrive
-VERSION := 1.1.0
+VERSION := 1.2.0
+
+LDFLAGS := -s -w
+ifneq ($(strip $(TUXDRIVE_OAUTH_CLIENT_ID)),)
+LDFLAGS += -X 'github.com/tuxdrive/tuxdrive/internal/config.BuiltinOAuthClientID=$(TUXDRIVE_OAUTH_CLIENT_ID)'
+endif
+ifneq ($(strip $(TUXDRIVE_OAUTH_CLIENT_SECRET)),)
+LDFLAGS += -X 'github.com/tuxdrive/tuxdrive/internal/config.BuiltinOAuthClientSecret=$(TUXDRIVE_OAUTH_CLIENT_SECRET)'
+endif
 
 .PHONY: all build test build-web embed-web package-deb clean
 
@@ -27,7 +35,7 @@ embed-web:
 
 build:
 	@mkdir -p dist
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/tuxdrive
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/tuxdrive
 
 package-deb: build
 	bash packaging/deb/build-deb.sh

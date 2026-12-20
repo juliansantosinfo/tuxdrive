@@ -38,12 +38,16 @@ export interface DaemonStatus {
   simulatorRunning: boolean;
   simulatorUrl: string;
   oauthConfigured: boolean;
+  builtinOauthAvailable?: boolean;
+  oauthSource?: 'custom' | 'builtin' | 'none';
   summary: DaemonSummary;
 }
 
 export interface GlobalSettings {
   oauthClientId: string;
   hasOauthClientSecret: boolean;
+  builtinOauthAvailable?: boolean;
+  oauthSource?: 'custom' | 'builtin' | 'none';
   syncIntervalSeconds: number;
   maxConcurrentTransfers: number;
   massDeleteThreshold: number;
@@ -59,6 +63,7 @@ export interface GlobalSettings {
 export interface GlobalSettingsUpdate {
   oauthClientId?: string;
   oauthClientSecret?: string;
+  clearOauthClientSecret?: boolean;
   syncIntervalSeconds?: number;
   maxConcurrentTransfers?: number;
   massDeleteThreshold?: number;

@@ -1,6 +1,6 @@
 # TuxDrive
 
-Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.1.0`, open-source, licença MIT).
+Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.2.0`, open-source, licença MIT).
 
 ---
 
@@ -12,7 +12,7 @@ Sincronizador bidirecional **Google Drive para Linux** em Go (`v1.1.0`, open-sou
 - **Selective Sync Granular:** selecione exatamente quais pastas remotas sincronizar localmente.
 - **Segurança em Primeiro Lugar:**
   - Cofre `AES-256-GCM` (`0600`) para tokens OAuth2 e senha do painel remoto.
-  - OAuth 2.0 PKCE (`S256`) com BYO Client ID e listener loopback local.
+  - OAuth 2.0 PKCE (`S256`) híbrido (credencial oficial embutida nos releases ou BYO Client ID próprio) e listener loopback local.
   - Disjuntor de exclusão em massa (*Mass-Delete Circuit Breaker*) + lixeira local (`.tuxdrive/trash/`) + envio apenas para a Lixeira do Google Drive.
   - Proteção contra *Path Traversal* e validação `Host`/`Origin` na API local (`127.0.0.1:8384`), além de autenticação por cookie `HttpOnly` e proteção contra força bruta no modo remoto.
 - **Simulador Local Google Drive v3:** embutido no binário para demonstração e testes determinísticos sem depender de conta externa.
@@ -42,6 +42,15 @@ make build
 ./dist/tuxdrive conflicts list
 ./dist/tuxdrive conflicts resolve-all --resolution keep_both
 ```
+
+---
+
+## Conectar com Google (Modelo Híbrido OAuth2)
+
+| Modo | Como funciona | Para quem é |
+| :--- | :--- | :--- |
+| **Release oficial (1 clique)** | Os binários oficiais do GitHub já trazem credenciais Google OAuth2 embutidas no build. Basta clicar em **Conectar com Google** no painel Web (ou rodar `tuxdrive accounts add-google`). Durante a fase beta, caso apareça a tela *"App não verificado"*, clique em **Avançado → Ir para TuxDrive**. | Usuários finais que baixam o binário ou `.deb` oficial. |
+| **Credencial própria (BYO JSON)** | Importe o JSON do Google Cloud (ou informe `Client ID` e `Client Secret`) em **Configurações Globais** ou via `tuxdrive config set-oauth`. A credencial própria tem prioridade sobre a oficial embutida, e você pode voltar para a credencial oficial em **Configurações Globais**. | Usuários avançados ou quem compila do código-fonte sem segredos embutidos. |
 
 ---
 
@@ -105,8 +114,24 @@ Você pode mover a pasta local de uma conta já conectada sem perder dados nem q
 ## Instalação Linux
 
 - **Modo usuário (sem `sudo`):** `./packaging/install.sh --user`
-- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.1.0_amd64.deb`
+- **Pacote Debian/Ubuntu (`.deb`):** `make package-deb` gera `dist/tuxdrive_1.2.0_amd64.deb`
 - **Serviço systemd:** `tuxdrive service install`
+
+---
+
+## Publicação de Releases (Mantenedores)
+
+O workflow [release.yml](.github/workflows/release.yml) automatiza testes, empacotamento e publicação no GitHub Releases:
+
+1. No repositório GitHub, cadastre os dois *Repository Secrets*: `TUXDRIVE_OAUTH_CLIENT_ID` e `TUXDRIVE_OAUTH_CLIENT_SECRET`.
+2. Crie e envie uma tag `v*` (ex.: `git tag v1.2.0 && git push origin v1.2.0`) ou dispare manualmente via `workflow_dispatch`.
+3. O pipeline executa `npm test` (Web) e `go test -race` (Go), injeta os segredos no binário via `-ldflags`, valida `SHA256SUMS` e publica `dist/tuxdrive`, `dist/tuxdrive_<versao>_amd64.deb` e `dist/SHA256SUMS` no GitHub Releases.
+
+Para compilar localmente já com as credenciais embutidas:
+
+```bash
+TUXDRIVE_OAUTH_CLIENT_ID=... TUXDRIVE_OAUTH_CLIENT_SECRET=... make all
+```
 
 ---
 

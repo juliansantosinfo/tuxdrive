@@ -7,11 +7,36 @@ import (
 )
 
 const (
-	Version            = "1.1.0"
-	DefaultListenAddr  = "127.0.0.1:8384"
-	DefaultSimAddr     = "127.0.0.1:8385"
-	DefaultUserAgent   = "TuxDrive/1.1.0 (Linux)"
+	Version          = "1.2.0"
+	DefaultListenAddr = "127.0.0.1:8384"
+	DefaultSimAddr   = "127.0.0.1:8385"
+	DefaultUserAgent = "TuxDrive/1.2.0 (Linux)"
 )
+
+// Builtin OAuth2 credentials can be injected at build time via -ldflags.
+var (
+	BuiltinOAuthClientID     = ""
+	BuiltinOAuthClientSecret = ""
+)
+
+// HasBuiltinOAuth reports whether both built-in OAuth2 credentials are present.
+func HasBuiltinOAuth() bool {
+	return strings.TrimSpace(BuiltinOAuthClientID) != "" && strings.TrimSpace(BuiltinOAuthClientSecret) != ""
+}
+
+// ResolveOAuthCredentials returns the effective OAuth2 client ID, client secret,
+// and source ("custom", "builtin", or "none"). Custom credentials take priority.
+func ResolveOAuthCredentials(customID, customSecret string) (clientID, clientSecret, source string) {
+	cid := strings.TrimSpace(customID)
+	csec := strings.TrimSpace(customSecret)
+	if cid != "" && csec != "" {
+		return cid, csec, "custom"
+	}
+	if HasBuiltinOAuth() {
+		return strings.TrimSpace(BuiltinOAuthClientID), strings.TrimSpace(BuiltinOAuthClientSecret), "builtin"
+	}
+	return "", "", "none"
+}
 
 // ExpandPath expands leading "~" or "~/" to the user's home directory and cleans the path.
 func ExpandPath(p string) string {

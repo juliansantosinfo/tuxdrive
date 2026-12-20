@@ -4,6 +4,8 @@ package store
 type AppSettings struct {
 	OAuthClientID          string `json:"oauthClientId"`
 	HasOAuthClientSecret   bool   `json:"hasOauthClientSecret"`
+	BuiltinOAuthAvailable  bool   `json:"builtinOauthAvailable"`
+	OAuthSource            string `json:"oauthSource"`
 	SyncIntervalSeconds    int    `json:"syncIntervalSeconds"`
 	MaxConcurrentTransfers int    `json:"maxConcurrentTransfers"`
 	MassDeleteThreshold    int    `json:"massDeleteThreshold"`

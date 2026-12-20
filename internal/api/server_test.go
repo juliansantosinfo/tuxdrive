@@ -569,3 +569,131 @@ func TestRelocateEndpointContract(t *testing.T) {
 		t.Fatalf("unexpected relocate response: %+v", relOut)
 	}
 }
+
+func TestHybridBuiltinAndCustomOAuth(t *testing.T) {
+	origID, origSecret := config.BuiltinOAuthClientID, config.BuiltinOAuthClientSecret
+	t.Cleanup(func() {
+		config.BuiltinOAuthClientID = origID
+		config.BuiltinOAuthClientSecret = origSecret
+	})
+
+	h, tmp := setupTestServer(t)
+
+	// 1. Neither built-in nor custom configured -> oauthConfigured: false, builtinOauthAvailable: false, oauthSource: "none"
+	config.BuiltinOAuthClientID = ""
+	config.BuiltinOAuthClientSecret = ""
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "127.0.0.1:8384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var statusOut struct {
+		OAuthConfigured       bool   `json:"oauthConfigured"`
+		BuiltinOAuthAvailable bool   `json:"builtinOauthAvailable"`
+		OAuthSource           string `json:"oauthSource"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &statusOut)
+	if statusOut.OAuthConfigured || statusOut.BuiltinOAuthAvailable || statusOut.OAuthSource != "none" {
+		t.Fatalf("expected none OAuth state, got %+v", statusOut)
+	}
+
+	// 2. Built-in configured, no custom -> oauthConfigured: true, builtinOauthAvailable: true, oauthSource: "builtin"
+	config.BuiltinOAuthClientID = "builtin-client-id.apps.googleusercontent.com"
+	config.BuiltinOAuthClientSecret = "GOCSPX-builtin-super-secret"
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &statusOut)
+	if !statusOut.OAuthConfigured || !statusOut.BuiltinOAuthAvailable || statusOut.OAuthSource != "builtin" {
+		t.Fatalf("expected builtin OAuth state, got %+v", statusOut)
+	}
+
+	// GET /api/v1/settings must report builtinOauthAvailable/oauthSource and never leak built-in secret
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), config.BuiltinOAuthClientSecret) {
+		t.Fatalf("settings leaked BuiltinOAuthClientSecret!")
+	}
+	var settingsOut store.AppSettings
+	_ = json.Unmarshal(rec.Body.Bytes(), &settingsOut)
+	if !settingsOut.BuiltinOAuthAvailable || settingsOut.OAuthSource != "builtin" {
+		t.Fatalf("expected builtin settings metadata, got %+v", settingsOut)
+	}
+
+	// POST /api/v1/auth/start with provider=google uses built-in client_id in authUrl
+	startBody, _ := json.Marshal(map[string]any{
+		"provider":      "google",
+		"localRootPath": filepath.Join(tmp, "builtin-drive"),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start with builtin failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startResp struct {
+		Status  string `json:"status"`
+		AuthURL string `json:"authUrl"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	if startResp.Status != "pending_browser" || !strings.Contains(startResp.AuthURL, "client_id="+url.QueryEscape(config.BuiltinOAuthClientID)) {
+		t.Fatalf("expected pending_browser with built-in client_id, got %+v", startResp)
+	}
+
+	// 3. Save custom OAuth credentials -> oauthSource: "custom" and authUrl uses custom client_id
+	customID := "custom-client-id.apps.googleusercontent.com"
+	putBody, _ := json.Marshal(map[string]any{
+		"oauthClientId":     customID,
+		"oauthClientSecret": "GOCSPX-custom-secret",
+	})
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader(putBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &settingsOut)
+	if settingsOut.OAuthSource != "custom" || !settingsOut.BuiltinOAuthAvailable {
+		t.Fatalf("expected custom OAuth source, got %+v", settingsOut)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(startBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start with custom failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	if !strings.Contains(startResp.AuthURL, "client_id="+url.QueryEscape(customID)) {
+		t.Fatalf("expected authUrl to use custom client_id, got %s", startResp.AuthURL)
+	}
+
+	// 4. Clear custom credentials -> reverts automatically to oauthSource: "builtin"
+	clearBody, _ := json.Marshal(map[string]any{
+		"oauthClientId":          "",
+		"clearOauthClientSecret": true,
+	})
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader(clearBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings clear failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &settingsOut)
+	if settingsOut.OAuthSource != "builtin" || !settingsOut.BuiltinOAuthAvailable {
+		t.Fatalf("expected revert to builtin OAuth source, got %+v", settingsOut)
+	}
+}

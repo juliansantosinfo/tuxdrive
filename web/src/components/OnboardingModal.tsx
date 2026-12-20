@@ -19,6 +19,7 @@ interface OnboardingModalProps {
   open: boolean;
   onClose: () => void;
   oauthConfigured: boolean;
+  builtinOauthAvailable?: boolean;
   settings: GlobalSettings | null;
   reconnectAccount?: Account | null;
   onConnected: (account: Account) => Promise<void>;
@@ -58,6 +59,7 @@ export function OnboardingModal({
   open,
   onClose,
   oauthConfigured,
+  builtinOauthAvailable = false,
   settings,
   reconnectAccount,
   onConnected,
@@ -74,6 +76,7 @@ export function OnboardingModal({
   // Google BYO Client ID + Secret fields
   const [clientId, setClientId] = useState(settings?.oauthClientId || '');
   const [clientSecret, setClientSecret] = useState('');
+  const [showCustomByo, setShowCustomByo] = useState(false);
   const [importFeedback, setImportFeedback] = useState('');
   const jsonInputRef = useRef<HTMLInputElement>(null);
 
@@ -98,6 +101,7 @@ export function OnboardingModal({
       setAuthUrl('');
       setCallbackInput('');
       setCompletingCallback(false);
+      setShowCustomByo(false);
       setError('');
       setImportFeedback('');
       setLoading(false);
@@ -202,9 +206,13 @@ export function OnboardingModal({
     }
   };
 
+  const useBuiltinOfficial =
+    Boolean(builtinOauthAvailable) && !showCustomByo && settings?.oauthSource !== 'custom';
+
   const handleConnect = async () => {
     setError('');
-    if (provider === 'google') {
+    const requiresCustomFields = provider === 'google' && !useBuiltinOfficial;
+    if (requiresCustomFields) {
       if (!clientId.trim()) {
         setError('Informe o Client ID do Google Cloud (ou importe o arquivo JSON da credencial).');
         return;
@@ -219,7 +227,7 @@ export function OnboardingModal({
 
     setLoading(true);
     try {
-      if (provider === 'google') {
+      if (requiresCustomFields) {
         const updated = await api.updateSettings({
           oauthClientId: clientId.trim(),
           ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
@@ -233,8 +241,12 @@ export function OnboardingModal({
         googleDocsMode,
         ...(provider === 'google'
           ? {
-              oauthClientId: clientId.trim(),
-              ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
+              ...(requiresCustomFields
+                ? {
+                    oauthClientId: clientId.trim(),
+                    ...(clientSecret.trim() ? { oauthClientSecret: clientSecret.trim() } : {}),
+                  }
+                : {}),
               openBrowser: true,
             }
           : {
@@ -359,15 +371,50 @@ export function OnboardingModal({
           </button>
         </div>
 
-        {/* Google BYO Client ID + Secret Guide */}
-        {provider === 'google' && (
+        {/* Google Official Built-in (1-click) OR BYO Client ID + Secret Guide */}
+        {provider === 'google' && useBuiltinOfficial ? (
+          <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-800 dark:bg-emerald-950/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                Credencial oficial do TuxDrive pronta ✓
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCustomByo(true)}
+                className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+              >
+                Usar credencial própria do Google Cloud (avançado)
+              </button>
+            </div>
+            <p className="text-xs text-emerald-900 dark:text-emerald-200">
+              Você pode conectar sua conta Google direto, sem precisar criar projeto no Google Cloud.
+            </p>
+            <div
+              role="note"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100"
+            >
+              Dica (fase beta): se o Google mostrar a tela &apos;App não verificado&apos;, clique em{' '}
+              <strong>Avançado → Ir para TuxDrive</strong> e marque a permissão de acesso aos arquivos do Drive.
+            </div>
+          </div>
+        ) : provider === 'google' ? (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                 <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400" />
                 Chave gratuita de acesso do Google (evita bloqueio 429)
               </div>
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
+                {builtinOauthAvailable && showCustomByo && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomByo(false)}
+                    className="text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    Usar credencial oficial em 1 clique
+                  </button>
+                )}
                 <input
                   ref={jsonInputRef}
                   type="file"
@@ -457,7 +504,7 @@ export function OnboardingModal({
               )}
             </div>
           </div>
-        )}
+        ) : null}
 
         {/* Simulator Fields */}
         {provider === 'simulator' && (

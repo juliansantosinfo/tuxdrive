@@ -268,13 +268,14 @@ func (e *Engine) ClientForAccount(acc store.Account) (drive.Client, error) {
 		if err != nil {
 			return "", err
 		}
-		var clientSecret string
+		var customSecret string
 		if secretEnc != "" {
 			if b, err := e.Vault.Decrypt(secretEnc); err == nil {
-				clientSecret = string(b)
+				customSecret = strings.TrimSpace(string(b))
 			}
 		}
-		refreshed, err := auth.RefreshToken(ctx, "", settings.OAuthClientID, clientSecret, tok.RefreshToken)
+		clientID, clientSecret, _ := config.ResolveOAuthCredentials(settings.OAuthClientID, customSecret)
+		refreshed, err := auth.RefreshToken(ctx, "", clientID, clientSecret, tok.RefreshToken)
 		if err != nil {
 			_ = e.Store.UpdateAccountStatus(cur.ID, "needs_reauth", err.Error())
 			return "", err

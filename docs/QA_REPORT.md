@@ -181,3 +181,41 @@ Todas as verificações contratuais, suítes automatizadas (Go + Race Detector e
   - `POST /api/v1/accounts/{id}/relocate` com `{"newLocalRootPath": "...", "mode": "fresh"}` retornou `200 OK`, preservou a pasta anterior intacta no disco e baixou os arquivos limpos na nova pasta.
   - CLI `tuxdrive accounts set-path --path ... --mode move <id>` retornou `200 OK` com `"newPath"` e `"mode": "move"` corretos.
 - **Empacotamento & Checksums:** `sha256sum -c dist/SHA256SUMS` (`tuxdrive: OK`, `tuxdrive_1.1.0_amd64.deb: OK`) e `dpkg-deb --info dist/tuxdrive_1.1.0_amd64.deb` (`Version: 1.1.0`) validados.
+
+---
+
+## 10. Homologação TuxDrive `v1.2.0` (Modelo Híbrido OAuth2 + GitHub Actions Release)
+
+**Data:** 2026-12-20  
+**Veredito `v1.2.0`:** **APROVADO**
+
+### 10.1. Revisão de Contrato, Workflow e Segurança
+
+- **Contrato (`docs/API_CONTRACT.md` vs `internal/config/config.go`, `internal/store/models.go`, `internal/api/server.go`, `web/src/`):** Paridade completa para `builtinOauthAvailable`, `oauthSource` (`"custom" | "builtin" | "none"`), `oauthConfigured` (`oauthSource != "none"`) e `clearOauthClientSecret`.
+- **Segurança & Segredos:** Nenhum segredo hardcoded no repositório; `BuiltinOAuthClientSecret` e `oauthClientSecret` nunca são expostos em `GET /api/v1/settings` ou `GET /api/v1/status`.
+- **Workflow CI/CD (`.github/workflows/release.yml`):** YAML válido (`yaml.safe_load` OK); injeta `TUXDRIVE_OAUTH_CLIENT_ID` e `TUXDRIVE_OAUTH_CLIENT_SECRET` exclusivamente via `${{ secrets.* }}` no passo `make embed-web package-deb`, executa testes Go (`-race`) e Frontend, verifica `sha256sum -c SHA256SUMS` e `dpkg-deb --info` antes de publicar a Release.
+
+### 10.2. Suítes Automatizadas (Sem Cache)
+
+| Suíte | Comando Executado | Resultado |
+|---|---|---|
+| Go + Race Detector | `CGO_ENABLED=1 go test -race -count=1 -v ./...` | **PASS** (inclui `TestHybridBuiltinAndCustomOAuth` em `internal/api`) |
+| Frontend Vitest | `cd web && npm test` | **PASS** (15/15 testes em `tests/App.test.tsx`, incluindo 1-clique com `builtinOauthAvailable` e botão `Voltar a usar credencial oficial`) |
+| Frontend Typecheck | `cd web && npx tsc -b --noEmit` | **PASS** (0 erros, sem alterar `web/dist`) |
+
+### 10.3. Execução E2E Real (Sem Secrets vs `-ldflags`)
+
+- **Binário padrão (`dist/tuxdrive` sem secrets):**
+  - `./dist/tuxdrive version` → `tuxdrive 1.2.0`.
+  - `GET /api/v1/status` e `GET /api/v1/settings` → `oauthConfigured: false`, `builtinOauthAvailable: false`, `oauthSource: "none"`.
+  - `POST /api/v1/auth/start` (`provider: "google"`) → `400 MISSING_CLIENT_ID`.
+- **Build temporário com `-ldflags` (`/tmp/tuxdrive-builtin-test`):**
+  - Compilado com `BuiltinOAuthClientID=test-builtin-id.apps.googleusercontent.com` e `BuiltinOAuthClientSecret=GOCSPX-test-secret`.
+  - `GET /api/v1/status` e `GET /api/v1/settings` → `oauthConfigured: true`, `builtinOauthAvailable: true`, `oauthSource: "builtin"` e ausência total do secret na resposta.
+  - `POST /api/v1/auth/start` (`provider: "google"`) → `pending_browser` usando `client_id=test-builtin-id.apps.googleusercontent.com`.
+  - `PUT /api/v1/settings` com par customizado → `oauthSource: "custom"`; limpeza com `oauthClientId: ""` + `clearOauthClientSecret: true` → reverteu para `oauthSource: "builtin"`.
+
+### 10.4. Empacotamento e Checksums (`v1.2.0`)
+
+- `sha256sum -c dist/SHA256SUMS`: `tuxdrive: OK`, `tuxdrive_1.2.0_amd64.deb: OK`.
+- `dpkg-deb --info dist/tuxdrive_1.2.0_amd64.deb`: `Package: tuxdrive`, `Version: 1.2.0`, `Architecture: amd64`.

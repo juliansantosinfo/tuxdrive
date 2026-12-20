@@ -110,6 +110,33 @@ export function GlobalSettingsModal({
     }
   };
 
+  const handleRevertToBuiltin = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      const updated = await api.updateSettings({
+        oauthClientId: '',
+        clearOauthClientSecret: true,
+      });
+      setOauthClientId('');
+      setOauthClientSecret('');
+      onSaved(updated);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao restaurar credencial oficial.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const oauthSource =
+    settings?.oauthSource ??
+    (settings?.oauthClientId && settings?.hasOauthClientSecret
+      ? 'custom'
+      : settings?.builtinOauthAvailable
+        ? 'builtin'
+        : 'none');
+
   return (
     <Modal
       open={open}
@@ -189,10 +216,37 @@ export function GlobalSettingsModal({
 
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/40">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Credencial Google OAuth2
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Credencial Google OAuth2
+              </div>
+              <span
+                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                  oauthSource === 'builtin'
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
+                    : oauthSource === 'custom'
+                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300'
+                      : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {oauthSource === 'builtin'
+                  ? 'Credencial oficial do TuxDrive ativa'
+                  : oauthSource === 'custom'
+                    ? 'Credencial própria (BYO) ativa'
+                    : 'Credencial não configurada'}
+              </span>
             </div>
-            <div>
+            <div className="flex flex-wrap items-center gap-2">
+              {settings?.builtinOauthAvailable && oauthSource === 'custom' && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleRevertToBuiltin()}
+                  className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
+                >
+                  Voltar a usar credencial oficial
+                </button>
+              )}
               <input
                 ref={jsonInputRef}
                 type="file"

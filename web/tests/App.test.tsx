@@ -96,7 +96,19 @@ function makeStatus(accounts: Account[], settings: GlobalSettings): DaemonStatus
     daemonState: openConflicts > 0 || pendingDeleteApprovals > 0 ? 'attention_required' : 'idle',
     simulatorRunning: true,
     simulatorUrl: 'http://127.0.0.1:8385',
-    oauthConfigured: Boolean(settings.oauthClientId),
+    oauthConfigured: Boolean(
+      settings.oauthSource === 'builtin' ||
+        (settings.oauthClientId && settings.hasOauthClientSecret) ||
+        settings.builtinOauthAvailable,
+    ),
+    builtinOauthAvailable: Boolean(settings.builtinOauthAvailable),
+    oauthSource:
+      settings.oauthSource ??
+      (settings.oauthClientId && settings.hasOauthClientSecret
+        ? 'custom'
+        : settings.builtinOauthAvailable
+          ? 'builtin'
+          : 'none'),
     summary: {
       totalAccounts: accounts.length,
       activeAccounts: accounts.filter((a) => a.status === 'active').length,
@@ -795,5 +807,75 @@ describe('TuxDrive Web UI', () => {
     });
 
     expect(await screen.findByText('/mnt/storage/GoogleDrive')).toBeInTheDocument();
+  });
+
+  it('OnboardingModal com builtinOauthAvailable conecta Google em 1 clique com dica beta e BYO recolhido', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [],
+      settings: makeSettings({
+        builtinOauthAvailable: true,
+        oauthSource: 'builtin',
+      }),
+    });
+
+    render(<App />);
+
+    await screen.findByText('Bem-vindo ao TuxDrive');
+    await user.click(screen.getByRole('button', { name: /Conectar Primeira Conta/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /Conta Google Real/i }));
+
+    expect(within(dialog).getByText('Credencial oficial do TuxDrive pronta ✓')).toBeInTheDocument();
+    expect(within(dialog).getByText(/App não verificado/i)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Client ID do Google Cloud')).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Conectar com Google' }));
+
+    await waitFor(() => {
+      const startCall = state.calls.find((c) => c.url === '/api/v1/auth/start' && c.method === 'POST');
+      expect(startCall).toBeDefined();
+      expect(startCall?.body).toMatchObject({
+        provider: 'google',
+        localRootPath: '~/TuxDrive/google',
+      });
+    });
+
+    expect(state.calls.some((c) => c.url === '/api/v1/settings' && c.method === 'PUT')).toBe(false);
+  });
+
+  it('GlobalSettingsModal permite voltar para credencial oficial enviando clearOauthClientSecret', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [makeAccount()],
+      settings: makeSettings({
+        oauthClientId: 'byo-123.apps.googleusercontent.com',
+        hasOauthClientSecret: true,
+        builtinOauthAvailable: true,
+        oauthSource: 'custom',
+      }),
+    });
+
+    render(<App />);
+
+    await screen.findByText('julian@simulador.local');
+    await user.click(screen.getByRole('button', { name: 'Configurações Globais' }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Credencial própria (BYO) ativa')).toBeInTheDocument();
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Voltar a usar credencial oficial' }),
+    );
+
+    await waitFor(() => {
+      const putCall = state.calls.find((c) => c.url === '/api/v1/settings' && c.method === 'PUT');
+      expect(putCall).toBeDefined();
+      expect(putCall?.body).toEqual({
+        oauthClientId: '',
+        clearOauthClientSecret: true,
+      });
+    });
   });
 });

@@ -421,20 +421,34 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings, _, _ := s.Engine.Store.GetSettings()
+	oauthSource := enrichSettingsOAuth(&settings)
 	simRunning := s.Engine.Simulator != nil && s.Engine.Simulator.Addr != ""
 	simURL := ""
 	if simRunning {
 		simURL = "http://" + s.Engine.Simulator.Addr
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":          config.Version,
-		"uptimeSeconds":    int64(time.Since(s.StartedAt).Seconds()),
-		"daemonState":      s.Engine.DaemonState(),
-		"simulatorRunning": simRunning,
-		"simulatorUrl":     simURL,
-		"oauthConfigured":  strings.TrimSpace(settings.OAuthClientID) != "" && settings.HasOAuthClientSecret,
-		"summary":          sum,
+		"version":               config.Version,
+		"uptimeSeconds":         int64(time.Since(s.StartedAt).Seconds()),
+		"daemonState":           s.Engine.DaemonState(),
+		"simulatorRunning":      simRunning,
+		"simulatorUrl":          simURL,
+		"oauthConfigured":       oauthSource != "none",
+		"builtinOauthAvailable": config.HasBuiltinOAuth(),
+		"oauthSource":           oauthSource,
+		"summary":               sum,
 	})
+}
+
+func enrichSettingsOAuth(st *store.AppSettings) string {
+	secretPlaceholder := ""
+	if st.HasOAuthClientSecret {
+		secretPlaceholder = "configured"
+	}
+	_, _, source := config.ResolveOAuthCredentials(st.OAuthClientID, secretPlaceholder)
+	st.BuiltinOAuthAvailable = config.HasBuiltinOAuth()
+	st.OAuthSource = source
+	return source
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -445,6 +459,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
 		}
+		enrichSettingsOAuth(&st)
 		writeJSON(w, http.StatusOK, st)
 	case http.MethodPut:
 		var req struct {
@@ -562,6 +577,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
 		}
+		enrichSettingsOAuth(&st)
 		writeJSON(w, http.StatusOK, st)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Método não permitido.")
@@ -687,17 +703,18 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
 	}
-	if strings.TrimSpace(settings.OAuthClientID) == "" {
-		writeError(w, http.StatusBadRequest, "MISSING_CLIENT_ID", "Configure o Client ID OAuth2 do Google Cloud antes de conectar uma conta Google real.")
-		return
-	}
-	var clientSecret string
+	var customSecret string
 	if secretEnc != "" {
 		if b, decErr := s.Engine.Vault.Decrypt(secretEnc); decErr == nil {
-			clientSecret = strings.TrimSpace(string(b))
+			customSecret = strings.TrimSpace(string(b))
 		}
 	}
-	if clientSecret == "" {
+	clientID, clientSecret, source := config.ResolveOAuthCredentials(settings.OAuthClientID, customSecret)
+	if source == "none" {
+		if strings.TrimSpace(settings.OAuthClientID) == "" {
+			writeError(w, http.StatusBadRequest, "MISSING_CLIENT_ID", "Configure o Client ID OAuth2 do Google Cloud antes de conectar uma conta Google real.")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "MISSING_CLIENT_SECRET", "O Google Cloud exige também o Client Secret (GOCSPX-...) da sua credencial Desktop App. Cole o Client Secret ou importe o arquivo JSON baixado do Google Cloud Console.")
 		return
 	}
@@ -721,7 +738,7 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 		pkceVerifier:   pkce.Verifier,
 		googleDocsMode: req.GoogleDocsMode,
 		localRootPath:  req.LocalRootPath,
-		oauthClientID:  settings.OAuthClientID,
+		oauthClientID:  clientID,
 		clientSecret:   clientSecret,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -747,7 +764,7 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	sess.ll = ll
 	s.mu.Unlock()
 
-	authURL := auth.BuildAuthURL(s.OAuthAuthURL, settings.OAuthClientID, ll.CallbackURL, state, pkce.Challenge)
+	authURL := auth.BuildAuthURL(s.OAuthAuthURL, clientID, ll.CallbackURL, state, pkce.Challenge)
 
 	if req.OpenBrowser {
 		_ = desktop.OpenURL(authURL)
