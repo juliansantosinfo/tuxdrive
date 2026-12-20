@@ -1,18 +1,43 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  CheckSquare,
   ChevronRight,
   ExternalLink,
   File,
   FileText,
   Folder,
   FolderOpen,
+  LayoutGrid,
+  LayoutList,
   Loader2,
   Search,
+  Square,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { Account, SelectiveSyncRule, TreeItem, TreeSection } from '../types/api';
 import { formatBytes, formatDateTime, humanizeSyncError } from '../utils/format';
 import { Modal } from './Modal';
+
+type ViewMode = 'list' | 'grid';
+type SortBy = 'name' | 'modifiedAt' | 'sizeBytes';
+type SortDir = 'asc' | 'desc';
+
+const VIEW_MODE_STORAGE_KEY = 'tuxdrive_explorer_view_mode';
+
+function readInitialViewMode(): ViewMode {
+  try {
+    return window.localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'grid' ? 'grid' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function isSafeHttpUrl(url: string | undefined): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url));
+}
 
 interface SelectiveSyncTabProps {
   account: Account;
@@ -73,6 +98,9 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
   const [loadingParents, setLoadingParents] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('');
+  const [viewMode, setViewMode] = useState<ViewMode>(readInitialViewMode);
+  const [sortBy, setSortBy] = useState<SortBy>('name');
+  const [sortDir, setSortDir] = useState<SortDir>('asc');
 
   // Pending selection changes keyed by driveFolderId
   const [pendingChanges, setPendingChanges] = useState<Record<string, SelectiveSyncRule>>({});
@@ -141,6 +169,25 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
     }
   };
 
+  const handleGoBack = () => {
+    if (breadcrumbs.length <= 1) return;
+    const nextBreadcrumbs = breadcrumbs.slice(0, -1);
+    const parentCrumb = nextBreadcrumbs[nextBreadcrumbs.length - 1];
+    setBreadcrumbs(nextBreadcrumbs);
+    if (parentCrumb) {
+      void loadParent(section, parentCrumb.id);
+    }
+  };
+
+  const handleChangeViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage errors (e.g., private browsing / quota)
+    }
+  };
+
   const getEffectiveSelected = (item: TreeItem): boolean => {
     const pending = pendingChanges[item.driveFileId];
     return pending ? pending.enabled : item.selected;
@@ -166,6 +213,67 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
           enabled: nextEnabled,
         },
       };
+    });
+  };
+
+  const getVisibleItems = useCallback(
+    (parentId: string): TreeItem[] => {
+      const rawItems = itemsByParent[parentId] ?? [];
+      const normalizedFilter = filter.trim().toLowerCase();
+      const filtered = normalizedFilter
+        ? rawItems.filter((it) => it.name.toLowerCase().includes(normalizedFilter))
+        : rawItems;
+
+      const factor = sortDir === 'asc' ? 1 : -1;
+      return [...filtered].sort((a, b) => {
+        if (a.isFolder !== b.isFolder) {
+          return a.isFolder ? -1 : 1;
+        }
+        let cmp = 0;
+        if (sortBy === 'modifiedAt') {
+          const tA = Date.parse(a.modifiedTime || '');
+          const tB = Date.parse(b.modifiedTime || '');
+          cmp = (Number.isNaN(tA) ? 0 : tA) - (Number.isNaN(tB) ? 0 : tB);
+        } else if (sortBy === 'sizeBytes') {
+          cmp = (a.sizeBytes || 0) - (b.sizeBytes || 0);
+        } else {
+          cmp = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+        }
+        if (cmp !== 0) return cmp * factor;
+        return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+      });
+    },
+    [itemsByParent, filter, sortBy, sortDir],
+  );
+
+  const visibleCurrentItems = useMemo(
+    () => getVisibleItems(currentRootId),
+    [getVisibleItems, currentRootId],
+  );
+
+  const visibleCurrentFolders = useMemo(
+    () => visibleCurrentItems.filter((it) => it.isFolder),
+    [visibleCurrentItems],
+  );
+
+  const batchSelectVisibleFolders = (targetEnabled: boolean) => {
+    if (visibleCurrentFolders.length === 0) return;
+    setPendingChanges((prev) => {
+      const next = { ...prev };
+      for (const item of visibleCurrentFolders) {
+        if (targetEnabled === item.selected) {
+          delete next[item.driveFileId];
+        } else {
+          next[item.driveFileId] = {
+            section,
+            driveFolderId: item.driveFileId,
+            remoteName: item.name,
+            remotePath: item.localRelPath || `${activeSectionMeta.label}/${item.name}`,
+            enabled: targetEnabled,
+          };
+        }
+      }
+      return next;
     });
   };
 
@@ -215,9 +323,7 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
   const renderItems = (parentId: string, depth = 0) => {
     const rawItems = itemsByParent[parentId] ?? [];
     const normalizedFilter = filter.trim().toLowerCase();
-    const items = normalizedFilter
-      ? rawItems.filter((it) => it.name.toLowerCase().includes(normalizedFilter))
-      : rawItems;
+    const items = getVisibleItems(parentId);
 
     if (loadingParents[parentId] && rawItems.length === 0) {
       return (
@@ -310,7 +416,7 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
               {!item.isFolder && <span>{formatBytes(item.sizeBytes)}</span>}
               <span className="hidden sm:inline">{formatDateTime(item.modifiedTime)}</span>
               <SyncStateBadge state={item.syncState} isGoogleDoc={item.isGoogleDoc} />
-              {item.webViewLink && (
+              {isSafeHttpUrl(item.webViewLink) && (
                 <a
                   href={item.webViewLink}
                   target="_blank"
@@ -330,6 +436,112 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
         </div>
       );
     });
+  };
+
+  const renderGridItems = () => {
+    const rawItems = itemsByParent[currentRootId] ?? [];
+    const normalizedFilter = filter.trim().toLowerCase();
+
+    if (loadingParents[currentRootId] && rawItems.length === 0) {
+      return (
+        <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="h-36 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+          <div className="h-36 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+        </div>
+      );
+    }
+
+    if (visibleCurrentItems.length === 0) {
+      return (
+        <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+          {normalizedFilter
+            ? 'Nenhum item encontrado com esse filtro.'
+            : 'Esta pasta está vazia no Google Drive.'}
+        </div>
+      );
+    }
+
+    return (
+      <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {visibleCurrentItems.map((item) => {
+          const isSelected = getEffectiveSelected(item);
+          return (
+            <div
+              key={item.driveFileId}
+              data-testid={`explorer-card-${item.driveFileId}`}
+              role={item.isFolder ? 'button' : undefined}
+              tabIndex={item.isFolder ? 0 : undefined}
+              onClick={item.isFolder ? () => openIntoFolder(item) : undefined}
+              onDoubleClick={item.isFolder ? () => openIntoFolder(item) : undefined}
+              onKeyDown={
+                item.isFolder
+                  ? (e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        openIntoFolder(item);
+                      }
+                    }
+                  : undefined
+              }
+              className={`flex flex-col justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 transition dark:border-slate-800 dark:bg-slate-900 ${
+                item.isFolder
+                  ? 'cursor-pointer hover:border-blue-300 hover:bg-slate-50 dark:hover:border-blue-700 dark:hover:bg-slate-800/60'
+                  : ''
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {item.isFolder ? (
+                    <Folder className="h-6 w-6 shrink-0 text-amber-500" aria-hidden="true" />
+                  ) : item.isGoogleDoc ? (
+                    <FileText className="h-6 w-6 shrink-0 text-indigo-500" aria-hidden="true" />
+                  ) : (
+                    <File className="h-6 w-6 shrink-0 text-slate-400" aria-hidden="true" />
+                  )}
+                  <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {item.name}
+                  </span>
+                </div>
+
+                {item.isFolder && (
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleSelectFolder(item)}
+                    aria-label={`Sincronizar pasta ${item.name}`}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  {item.isFolder ? 'Pasta' : formatBytes(item.sizeBytes)}
+                </span>
+                <span>{formatDateTime(item.modifiedTime)}</span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
+                <SyncStateBadge state={item.syncState} isGoogleDoc={item.isGoogleDoc} />
+                {isSafeHttpUrl(item.webViewLink) && (
+                  <a
+                    href={item.webViewLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                  >
+                    Abrir na web
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   return (
@@ -358,16 +570,51 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
           })}
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" aria-hidden="true" />
-          <input
-            type="search"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filtrar por nome..."
-            aria-label="Filtrar pastas e arquivos por nome"
-            className="w-full rounded-xl border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Modo de visualização"
+            className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800"
+          >
+            <button
+              type="button"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => handleChangeViewMode('list')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                viewMode === 'list'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <LayoutList className="h-3.5 w-3.5" aria-hidden="true" />
+              Lista
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === 'grid'}
+              onClick={() => handleChangeViewMode('grid')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                viewMode === 'grid'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+              Cartões
+            </button>
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" aria-hidden="true" />
+            <input
+              type="search"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filtrar por nome..."
+              aria-label="Filtrar pastas e arquivos por nome"
+              className="w-full rounded-xl border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
         </div>
       </div>
 
@@ -386,26 +633,89 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
         </div>
       )}
 
-      {/* Breadcrumbs */}
-      <nav aria-label="Caminho na nuvem" className="flex flex-wrap items-center gap-1 text-sm text-slate-600 dark:text-slate-400">
-        {breadcrumbs.map((crumb, idx) => (
-          <div key={crumb.id} className="flex items-center gap-1">
-            {idx > 0 && <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden="true" />}
+      {/* Breadcrumbs + Back + Sort + Batch Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {breadcrumbs.length > 1 && (
             <button
               type="button"
-              onClick={() => {
-                setBreadcrumbs((prev) => prev.slice(0, idx + 1));
-                void loadParent(section, crumb.id);
-              }}
-              className={`rounded px-1.5 py-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 ${
-                idx === breadcrumbs.length - 1 ? 'font-semibold text-slate-900 dark:text-slate-100' : ''
-              }`}
+              onClick={handleGoBack}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              {crumb.name}
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Voltar
+            </button>
+          )}
+          <nav aria-label="Caminho na nuvem" className="flex flex-wrap items-center gap-1 text-sm text-slate-600 dark:text-slate-400">
+            {breadcrumbs.map((crumb, idx) => (
+              <div key={crumb.id} className="flex items-center gap-1">
+                {idx > 0 && <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden="true" />}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBreadcrumbs((prev) => prev.slice(0, idx + 1));
+                    void loadParent(section, crumb.id);
+                  }}
+                  className={`rounded px-1.5 py-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                    idx === breadcrumbs.length - 1 ? 'font-semibold text-slate-900 dark:text-slate-100' : ''
+                  }`}
+                >
+                  {crumb.name}
+                </button>
+              </div>
+            ))}
+          </nav>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Ordenar por"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortBy)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <option value="name">Nome</option>
+              <option value="modifiedAt">Data</option>
+              <option value="sizeBytes">Tamanho</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+              aria-label={sortDir === 'asc' ? 'Ordem crescente' : 'Ordem decrescente'}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {sortDir === 'asc' ? (
+                <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {sortDir === 'asc' ? 'Crescente' : 'Decrescente'}
             </button>
           </div>
-        ))}
-      </nav>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={visibleCurrentFolders.length === 0}
+              onClick={() => batchSelectVisibleFolders(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              Marcar pastas
+            </button>
+            <button
+              type="button"
+              disabled={visibleCurrentFolders.length === 0}
+              onClick={() => batchSelectVisibleFolders(false)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Square className="h-3.5 w-3.5" aria-hidden="true" />
+              Desmarcar pastas
+            </button>
+          </div>
+        </div>
+      </div>
 
       {error && (
         <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200">
@@ -413,14 +723,23 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
         </div>
       )}
 
-      {/* Tree Container */}
-      <div
-        role="tree"
-        aria-label={`Arquivos e pastas em ${activeSectionMeta.label}`}
-        className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
-      >
-        {renderItems(currentRootId, 0)}
-      </div>
+      {/* Tree / Grid Container */}
+      {viewMode === 'list' ? (
+        <div
+          role="tree"
+          aria-label={`Arquivos e pastas em ${activeSectionMeta.label}`}
+          className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+        >
+          {renderItems(currentRootId, 0)}
+        </div>
+      ) : (
+        <div
+          aria-label={`Cartões de arquivos e pastas em ${activeSectionMeta.label}`}
+          className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+        >
+          {renderGridItems()}
+        </div>
+      )}
 
       {/* Floating Pending Changes Bar */}
       {pendingList.length > 0 && (

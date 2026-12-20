@@ -282,11 +282,14 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
       }
 
       if (url.startsWith('/api/v1/accounts/') && url.includes('/tree')) {
+        const u = new URL(url, 'http://127.0.0.1');
+        const parentId = u.searchParams.get('parentId') || 'root';
+        const items = state.treeItems.filter((it) => (it.parentId || 'root') === parentId);
         return json({
           accountId: state.accounts[0]?.id ?? 'acc_01',
-          section: 'my_drive',
-          parentId: 'root',
-          items: state.treeItems,
+          section: u.searchParams.get('section') || 'my_drive',
+          parentId,
+          items,
         });
       }
 
@@ -420,6 +423,27 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
 
 describe('TuxDrive Web UI', () => {
   beforeEach(() => {
+    const storageMap = new Map<string, string>();
+    const mockStorage = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+      clear: () => {
+        storageMap.clear();
+      },
+      key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
+      get length() {
+        return storageMap.size;
+      },
+    };
+    Object.defineProperty(window, 'localStorage', {
+      value: mockStorage,
+      configurable: true,
+    });
     MockEventSource.instances = [];
     vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
   });
@@ -1085,5 +1109,179 @@ describe('TuxDrive Web UI', () => {
         bandwidthLimitKbps: 256,
       });
     });
+  });
+
+  it('alterna entre Lista e Cartões no explorador com persistência em localStorage e navega com Voltar', async () => {
+    const user = userEvent.setup();
+    setupMockFetch({
+      accounts: [makeAccount()],
+      treeItems: [
+        {
+          driveFileId: 'fld_alpha',
+          parentId: 'root',
+          name: 'Alpha',
+          mimeType: 'application/vnd.google-apps.folder',
+          isFolder: true,
+          isGoogleDoc: false,
+          sizeBytes: 0,
+          modifiedTime: '2026-12-20T05:00:00Z',
+          webViewLink: 'https://drive.google.com/drive/folders/fld_alpha',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Meu Drive/Alpha',
+        },
+        {
+          driveFileId: 'file_sub',
+          parentId: 'fld_alpha',
+          name: 'subarquivo.pdf',
+          mimeType: 'application/pdf',
+          isFolder: false,
+          isGoogleDoc: false,
+          sizeBytes: 2048,
+          modifiedTime: '2026-12-20T06:00:00Z',
+          webViewLink: 'https://drive.google.com/file/d/file_sub',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Meu Drive/Alpha/subarquivo.pdf',
+        },
+      ],
+    });
+
+    render(<App />);
+    await screen.findByText('Alpha');
+
+    const listBtn = screen.getByRole('button', { name: 'Lista' });
+    const gridBtn = screen.getByRole('button', { name: 'Cartões' });
+    expect(listBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(gridBtn).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(gridBtn);
+    expect(gridBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(window.localStorage.getItem('tuxdrive_explorer_view_mode')).toBe('grid');
+
+    const card = screen.getByTestId('explorer-card-fld_alpha');
+    await user.click(card);
+
+    expect(await screen.findByText('subarquivo.pdf')).toBeInTheDocument();
+    const backBtn = screen.getByRole('button', { name: 'Voltar' });
+    await user.click(backBtn);
+
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Voltar' })).not.toBeInTheDocument();
+  });
+
+  it('ordena itens por Nome, Data e Tamanho mantendo pastas antes de arquivos e permite seleção em lote', async () => {
+    const user = userEvent.setup();
+    setupMockFetch({
+      accounts: [makeAccount()],
+      treeItems: [
+        {
+          driveFileId: 'file_pequeno',
+          parentId: 'root',
+          name: 'a-pequeno.txt',
+          mimeType: 'text/plain',
+          isFolder: false,
+          isGoogleDoc: false,
+          sizeBytes: 100,
+          modifiedTime: '2026-12-20T01:00:00Z',
+          webViewLink: 'https://drive.google.com/file/d/file_pequeno',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Meu Drive/a-pequeno.txt',
+        },
+        {
+          driveFileId: 'fld_zeta',
+          parentId: 'root',
+          name: 'Zeta',
+          mimeType: 'application/vnd.google-apps.folder',
+          isFolder: true,
+          isGoogleDoc: false,
+          sizeBytes: 0,
+          modifiedTime: '2026-12-20T02:00:00Z',
+          webViewLink: 'https://drive.google.com/drive/folders/fld_zeta',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Meu Drive/Zeta',
+        },
+        {
+          driveFileId: 'fld_beta',
+          parentId: 'root',
+          name: 'Beta',
+          mimeType: 'application/vnd.google-apps.folder',
+          isFolder: true,
+          isGoogleDoc: false,
+          sizeBytes: 0,
+          modifiedTime: '2026-12-20T04:00:00Z',
+          webViewLink: 'https://drive.google.com/drive/folders/fld_beta',
+          selected: false,
+          syncState: 'ignored',
+          localRelPath: 'Meu Drive/Beta',
+        },
+        {
+          driveFileId: 'file_grande',
+          parentId: 'root',
+          name: 'z-grande.bin',
+          mimeType: 'application/octet-stream',
+          isFolder: false,
+          isGoogleDoc: false,
+          sizeBytes: 50000,
+          modifiedTime: '2026-12-20T03:00:00Z',
+          webViewLink: 'https://drive.google.com/file/d/file_grande',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Meu Drive/z-grande.bin',
+        },
+      ],
+    });
+
+    render(<App />);
+    await screen.findByText('Beta');
+
+    const getOrder = () => {
+      const tree = screen.getByRole('tree');
+      const labels = Array.from(tree.querySelectorAll('[role="treeitem"]')).map(
+        (el) => el.textContent || '',
+      );
+      return labels;
+    };
+
+    // Default: name asc, folders before files -> Beta, Zeta, a-pequeno.txt, z-grande.bin
+    let order = getOrder();
+    expect(order[0]).toContain('Beta');
+    expect(order[1]).toContain('Zeta');
+    expect(order[2]).toContain('a-pequeno.txt');
+    expect(order[3]).toContain('z-grande.bin');
+
+    // Sort by modifiedAt asc -> Zeta (02:00), Beta (04:00), a-pequeno.txt (01:00), z-grande.bin (03:00)
+    await user.selectOptions(screen.getByLabelText('Ordenar por'), 'modifiedAt');
+    order = getOrder();
+    expect(order[0]).toContain('Zeta');
+    expect(order[1]).toContain('Beta');
+    expect(order[2]).toContain('a-pequeno.txt');
+    expect(order[3]).toContain('z-grande.bin');
+
+    // Sort by sizeBytes desc -> folders still first, z-grande.bin (50000) before a-pequeno.txt (100)
+    await user.selectOptions(screen.getByLabelText('Ordenar por'), 'sizeBytes');
+    await user.click(screen.getByRole('button', { name: 'Ordem crescente' }));
+    order = getOrder();
+    expect(order[0]).toContain('Beta');
+    expect(order[1]).toContain('Zeta');
+    expect(order[2]).toContain('z-grande.bin');
+    expect(order[3]).toContain('a-pequeno.txt');
+
+    // Batch check all visible folders (Beta goes false -> true)
+    await user.click(screen.getByRole('button', { name: 'Marcar pastas' }));
+    expect(screen.getByLabelText('Sincronizar pasta Beta')).toBeChecked();
+    expect(screen.getByLabelText('Sincronizar pasta Zeta')).toBeChecked();
+
+    // Batch uncheck all visible folders (Zeta goes true -> false, Beta returns to false)
+    await user.click(screen.getByRole('button', { name: 'Desmarcar pastas' }));
+    expect(screen.getByLabelText('Sincronizar pasta Beta')).not.toBeChecked();
+    expect(screen.getByLabelText('Sincronizar pasta Zeta')).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Aplicar Seleção' }));
+    expect(
+      await screen.findByText('O que fazer com as cópias locais das pastas desmarcadas?'),
+    ).toBeInTheDocument();
   });
 });
