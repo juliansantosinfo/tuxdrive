@@ -20,6 +20,7 @@ interface OnboardingModalProps {
   onClose: () => void;
   oauthConfigured: boolean;
   settings: GlobalSettings | null;
+  reconnectAccount?: Account | null;
   onConnected: (account: Account) => Promise<void>;
   onSettingsUpdated: (settings: GlobalSettings) => void;
 }
@@ -58,6 +59,7 @@ export function OnboardingModal({
   onClose,
   oauthConfigured,
   settings,
+  reconnectAccount,
   onConnected,
   onSettingsUpdated,
 }: OnboardingModalProps) {
@@ -95,8 +97,19 @@ export function OnboardingModal({
       setError('');
       setImportFeedback('');
       setLoading(false);
+      return;
     }
-  }, [open]);
+
+    if (reconnectAccount) {
+      setProvider(reconnectAccount.provider);
+      setLocalRootPath(reconnectAccount.localRootPath);
+      setGoogleDocsMode(reconnectAccount.googleDocsMode);
+      if (reconnectAccount.provider === 'simulator') {
+        setSimEmail(reconnectAccount.email);
+        setSimName(reconnectAccount.displayName);
+      }
+    }
+  }, [open, reconnectAccount]);
 
   // Poll OAuth session when waiting for browser
   useEffect(() => {
@@ -263,8 +276,12 @@ export function OnboardingModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="Conectar nova conta ao TuxDrive"
-      description="Escolha entre uma conta real do Google Drive ou o Simulador Local para testes rápidos."
+      title={reconnectAccount ? `Reconectar ${reconnectAccount.email}` : 'Conectar nova conta ao TuxDrive'}
+      description={
+        reconnectAccount
+          ? 'Atualize a autorização da sua conta mantendo a pasta local e as preferências já configuradas.'
+          : 'Escolha entre uma conta real do Google Drive ou o Simulador Local para testes rápidos.'
+      }
       maxWidthClass="max-w-3xl"
     >
       <div className="space-y-6">
@@ -498,6 +515,11 @@ export function OnboardingModal({
               <Loader2 className="h-4 w-4 animate-spin" />
               Aguardando autorização no navegador...
             </div>
+            <p className="mt-1 text-xs font-medium text-amber-900 dark:text-amber-200">
+              Atenção na tela do Google: marque a caixinha{' '}
+              <code>[✓] Ver, editar, criar e excluir todos os seus arquivos do Google Drive</code>{' '}
+              antes de clicar em Continuar.
+            </p>
             <p className="mt-1 text-xs text-blue-800 dark:text-blue-300">
               Se a página do Google não abriu automaticamente, copie ou abra o link abaixo:
             </p>
@@ -536,6 +558,17 @@ export function OnboardingModal({
             className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
           >
             {error}
+          </div>
+        )}
+
+        {provider === 'google' && (
+          <div
+            role="note"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100"
+          >
+            Atenção na tela do Google: marque a caixinha{' '}
+            <code>[✓] Ver, editar, criar e excluir todos os seus arquivos do Google Drive</code>{' '}
+            antes de clicar em Continuar.
           </div>
         )}
 

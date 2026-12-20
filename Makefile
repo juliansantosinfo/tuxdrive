@@ -1,7 +1,7 @@
 export PATH := /var/lib/openbot/OpenBot/Shared/toolchains/go/bin:/var/lib/openbot/OpenBot/Shared/toolchains/node/bin:$(PATH)
 
 BINARY := dist/tuxdrive
-VERSION := 1.0.1
+VERSION := 1.0.2
 
 .PHONY: all build test build-web embed-web package-deb clean
 

@@ -136,6 +136,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 
 	// Fake Google OAuth2 + userinfo server
 	failExchange := true
+	returnedScope := "https://www.googleapis.com/auth/drive openid email profile"
 	oauthMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
@@ -148,6 +149,7 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 				"access_token":  "ya29.mock-access",
 				"refresh_token": "1//mock-refresh",
 				"token_type":    "Bearer",
+				"scope":         returnedScope,
 				"expires_in":    3600,
 			})
 		case "/userinfo":
@@ -233,8 +235,31 @@ func TestOAuthSecretValidationInlineAndSyncCallback(t *testing.T) {
 		t.Fatalf("expected synchronous 400 HTML with error, got %d: %s", cbResp.StatusCode, string(cbBody))
 	}
 
-	// 3. Now succeed token exchange and test reconnection of same email
+	// 3. Token without Drive scope must be rejected synchronously in /oauth/callback
 	failExchange = false
+	returnedScope = "openid email profile"
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(inlineBody))
+	req.Host = "127.0.0.1:8384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	au, _ = url.Parse(startResp.AuthURL)
+	if au.Query().Get("include_granted_scopes") != "true" {
+		t.Fatalf("expected include_granted_scopes=true in authUrl, got %s", startResp.AuthURL)
+	}
+	state = au.Query().Get("state")
+	cbResp, err = http.Get(startResp.CallbackURL + "?code=noscope&state=" + url.QueryEscape(state))
+	if err != nil {
+		t.Fatalf("noscope callback: %v", err)
+	}
+	cbBody, _ = io.ReadAll(cbResp.Body)
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(cbBody), "Permissão do Google Drive não foi marcada") {
+		t.Fatalf("expected 400 missing drive scope HTML, got %d: %s", cbResp.StatusCode, string(cbBody))
+	}
+
+	// 4. Now succeed token exchange with full Drive scope and test reconnection of same email
+	returnedScope = "https://www.googleapis.com/auth/drive openid email profile"
 	for attempt := 1; attempt <= 2; attempt++ {
 		req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", bytes.NewReader(inlineBody))
 		req.Host = "127.0.0.1:8384"

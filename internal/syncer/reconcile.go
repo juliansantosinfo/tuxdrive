@@ -76,7 +76,11 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 
 	client, err := e.ClientForAccount(acc)
 	if err != nil {
-		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
+		status := "error"
+		if drive.IsAuthOrScopeError(err) {
+			status = "needs_reauth"
+		}
+		_ = e.Store.UpdateAccountStatus(acc.ID, status, err.Error())
 		return err
 	}
 
@@ -91,7 +95,11 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
 	// 1. Build remote snapshot respecting Selective Sync and .driveignore
 	remoteNodes, err := e.buildRemoteSnapshot(ctx, client, acc, matcher)
 	if err != nil {
-		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
+		status := "error"
+		if drive.IsAuthOrScopeError(err) {
+			status = "needs_reauth"
+		}
+		_ = e.Store.UpdateAccountStatus(acc.ID, status, err.Error())
 		e.logAndPublish(acc.ID, "sync_error", "error", "", "Erro ao listar Drive: "+err.Error(), 0)
 		return err
 	}

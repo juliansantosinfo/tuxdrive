@@ -44,3 +44,15 @@ export function quotaPercentage(used: number, total: number): number {
   if (!total || total <= 0) return 0;
   return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
 }
+
+export function humanizeSyncError(msg: string): string {
+  if (!msg) return '';
+  const lower = msg.toLowerCase();
+  if (
+    msg.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT') ||
+    lower.includes('insufficient authentication scopes')
+  ) {
+    return "Faltou marcar a permissão do Google Drive durante o login. Clique em Reconectar e marque a caixa [✓] 'Ver, editar, criar e excluir todos os seus arquivos do Google Drive' na tela do Google.";
+  }
+  return msg;
+}

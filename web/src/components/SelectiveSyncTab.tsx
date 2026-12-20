@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { Account, SelectiveSyncRule, TreeItem, TreeSection } from '../types/api';
-import { formatBytes, formatDateTime } from '../utils/format';
+import { formatBytes, formatDateTime, humanizeSyncError } from '../utils/format';
 import { Modal } from './Modal';
 
 interface SelectiveSyncTabProps {
@@ -92,7 +92,11 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
         const res = await api.getTree(account.id, sec, parentId);
         setItemsByParent((prev) => ({ ...prev, [parentId]: res.items }));
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Erro ao carregar pastas da nuvem.');
+        setError(
+          err instanceof Error
+            ? humanizeSyncError(err.message)
+            : 'Erro ao carregar pastas da nuvem.',
+        );
       } finally {
         setLoadingParents((prev) => ({ ...prev, [parentId]: false }));
       }

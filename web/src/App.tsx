@@ -20,6 +20,7 @@ import { OnboardingModal } from './components/OnboardingModal';
 import { SelectiveSyncTab } from './components/SelectiveSyncTab';
 import { Sidebar } from './components/Sidebar';
 import { useEventStream } from './hooks/useEventStream';
+import { humanizeSyncError } from './utils/format';
 import type {
   Account,
   ActivityItem,
@@ -44,6 +45,7 @@ export function App() {
   const [toastMessage, setToastMessage] = useState('');
 
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [reconnectAccount, setReconnectAccount] = useState<Account | null>(null);
   const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
   const [conflictRefreshSignal, setConflictRefreshSignal] = useState(0);
   const [liveActivities, setLiveActivities] = useState<ActivityItem[]>([]);
@@ -327,7 +329,10 @@ export function App() {
             <div className="mt-6 flex flex-wrap justify-center gap-3">
               <button
                 type="button"
-                onClick={() => setOnboardingOpen(true)}
+                onClick={() => {
+                  setReconnectAccount(null);
+                  setOnboardingOpen(true);
+                }}
                 className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-blue-700"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
@@ -353,7 +358,10 @@ export function App() {
               setSelectedAccountId(id);
               setActiveTab('overview');
             }}
-            onAddAccount={() => setOnboardingOpen(true)}
+            onAddAccount={() => {
+              setReconnectAccount(null);
+              setOnboardingOpen(true);
+            }}
             onOpenGlobalSettings={() => setGlobalSettingsOpen(true)}
           />
 
@@ -379,14 +387,18 @@ export function App() {
                             : 'Reautenticação necessária'}
                         </div>
                         <p className="mt-0.5 text-xs text-amber-900 dark:text-amber-200">
-                          {activeAccount.lastError ||
-                            'Sua sessão do Google expirou. Reconecte para retomar a sincronização.'}
+                          {activeAccount.lastError
+                            ? humanizeSyncError(activeAccount.lastError)
+                            : 'Sua sessão do Google expirou. Reconecte para retomar a sincronização.'}
                         </p>
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setOnboardingOpen(true)}
+                      onClick={() => {
+                        setReconnectAccount(activeAccount);
+                        setOnboardingOpen(true);
+                      }}
                       className="rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
                     >
                       Reconectar
@@ -498,19 +510,29 @@ export function App() {
 
       <OnboardingModal
         open={onboardingOpen}
-        onClose={() => setOnboardingOpen(false)}
+        onClose={() => {
+          setOnboardingOpen(false);
+          setReconnectAccount(null);
+        }}
         oauthConfigured={Boolean(status?.oauthConfigured)}
         settings={settings}
+        reconnectAccount={reconnectAccount}
         onConnected={async (account) => {
           await refreshCore();
           setSelectedAccountId(account.id);
           setActiveTab('overview');
+          setReconnectAccount(null);
           showToast(`Conta ${account.email} conectada com sucesso!`);
         }}
         onSettingsUpdated={(updated) => {
           setSettings(updated);
           setStatus((prev) =>
-            prev ? { ...prev, oauthConfigured: Boolean(updated.oauthClientId) } : prev,
+            prev
+              ? {
+                  ...prev,
+                  oauthConfigured: Boolean(updated.oauthClientId && updated.hasOauthClientSecret),
+                }
+              : prev,
           );
         }}
       />
@@ -522,7 +544,12 @@ export function App() {
         onSaved={(updated) => {
           setSettings(updated);
           setStatus((prev) =>
-            prev ? { ...prev, oauthConfigured: Boolean(updated.oauthClientId) } : prev,
+            prev
+              ? {
+                  ...prev,
+                  oauthConfigured: Boolean(updated.oauthClientId && updated.hasOauthClientSecret),
+                }
+              : prev,
           );
           showToast('Configurações globais salvas.');
         }}

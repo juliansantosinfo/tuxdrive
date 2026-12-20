@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -113,9 +114,50 @@ func (c *HTTPClient) doWithRetry(ctx context.Context, buildReq func() (*http.Req
 	return nil, fmt.Errorf("unexpected retry exhaustion")
 }
 
+var ErrAuthOrScope = errors.New("auth or scope error")
+
+type friendlyAPIError struct {
+	msg         string
+	authOrScope bool
+}
+
+func (e *friendlyAPIError) Error() string {
+	return e.msg
+}
+
+func (e *friendlyAPIError) Unwrap() error {
+	if e.authOrScope {
+		return ErrAuthOrScope
+	}
+	return nil
+}
+
+// IsAuthOrScopeError reports whether err indicates an expired/revoked session or missing Drive scope.
+func IsAuthOrScopeError(err error) bool {
+	return errors.Is(err, ErrAuthOrScope)
+}
+
 func decodeAPIError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	return fmt.Errorf("drive api status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	text := string(body)
+	if strings.Contains(text, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") || strings.Contains(text, "insufficientPermissions") {
+		return &friendlyAPIError{
+			msg:         "Permissão insuficiente no Google Drive: clique em Reconectar e marque a caixa [✓] 'Ver, editar, criar e excluir todos os seus arquivos do Google Drive' na tela do Google.",
+			authOrScope: true,
+		}
+	}
+	if resp.StatusCode == http.StatusUnauthorized || strings.Contains(text, "UNAUTHENTICATED") || strings.Contains(text, "invalid_grant") {
+		return &friendlyAPIError{
+			msg:         "Sessão do Google expirada ou revogada. Clique em Reconectar para autorizar novamente.",
+			authOrScope: true,
+		}
+	}
+	if strings.Contains(text, "accessNotConfigured") || strings.Contains(text, "SERVICE_DISABLED") {
+		return &friendlyAPIError{
+			msg: "A Google Drive API não está ativada neste projeto do Google Cloud Console. Ative 'Google Drive API' em Biblioteca e tente novamente.",
+		}
+	}
+	return fmt.Errorf("drive api status %d: %s", resp.StatusCode, strings.TrimSpace(text))
 }
 
 type rawDriveFile struct {

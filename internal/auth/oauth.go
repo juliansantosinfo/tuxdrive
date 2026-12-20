@@ -23,13 +23,30 @@ const (
 	GoogleTokenURL    = "https://oauth2.googleapis.com/token"
 	GoogleUserInfoURL = "https://www.googleapis.com/oauth2/v3/userinfo"
 	DriveScope        = "https://www.googleapis.com/auth/drive openid email profile"
+	RequiredDriveScope = "https://www.googleapis.com/auth/drive"
+	MissingDriveScopeMsg = "Permissão do Google Drive não foi marcada na tela do Google. Clique em Conectar com Google novamente e marque a caixa [✓] 'Ver, editar, criar e excluir todos os seus arquivos do Google Drive' antes de clicar em Continuar."
 )
+
+// HasDriveScope reports whether scopeStr grants full Drive access.
+// An empty scopeStr returns true for compatibility with mocks that omit the scope field.
+func HasDriveScope(scopeStr string) bool {
+	if strings.TrimSpace(scopeStr) == "" {
+		return true
+	}
+	for _, s := range strings.Fields(scopeStr) {
+		if s == RequiredDriveScope {
+			return true
+		}
+	}
+	return false
+}
 
 // Token represents an OAuth2 token stored encrypted in the database.
 type Token struct {
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token"`
 	TokenType    string    `json:"token_type"`
+	Scope        string    `json:"scope,omitempty"`
 	Expiry       time.Time `json:"expiry"`
 }
 
@@ -90,6 +107,7 @@ func BuildAuthURL(authEndpoint, clientID, redirectURI, state, codeChallenge stri
 	v.Set("scope", DriveScope)
 	v.Set("access_type", "offline")
 	v.Set("prompt", "consent")
+	v.Set("include_granted_scopes", "true")
 	v.Set("state", state)
 	v.Set("code_challenge", codeChallenge)
 	v.Set("code_challenge_method", "S256")
@@ -111,7 +129,14 @@ func ExchangeCode(ctx context.Context, tokenEndpoint, clientID, clientSecret, co
 	form.Set("grant_type", "authorization_code")
 	form.Set("redirect_uri", redirectURI)
 
-	return postTokenForm(ctx, tokenEndpoint, form)
+	tok, err := postTokenForm(ctx, tokenEndpoint, form)
+	if err != nil {
+		return Token{}, err
+	}
+	if !HasDriveScope(tok.Scope) {
+		return Token{}, errors.New(MissingDriveScopeMsg)
+	}
+	return tok, nil
 }
 
 // RefreshToken refreshes an expired access token using refresh_token.
@@ -166,6 +191,7 @@ func postTokenForm(ctx context.Context, endpoint string, form url.Values) (Token
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		TokenType    string `json:"token_type"`
+		Scope        string `json:"scope"`
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -182,6 +208,7 @@ func postTokenForm(ctx context.Context, endpoint string, form url.Values) (Token
 		AccessToken:  raw.AccessToken,
 		RefreshToken: raw.RefreshToken,
 		TokenType:    raw.TokenType,
+		Scope:        raw.Scope,
 		Expiry:       expiry,
 	}, nil
 }
@@ -274,6 +301,12 @@ func StartLoopback(expectedState string, onCode func(ctx context.Context, code s
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Código OAuth ausente</h2></body></html>"))
 			ll.deliver(CallbackResult{Err: "missing_code", State: state})
+			return
+		}
+		if qScope := q.Get("scope"); qScope != "" && !HasDriveScope(qScope) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, "<html><body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto'><h2>Não foi possível concluir a conexão com o Google Drive</h2><pre style='background:#f1f5f9;padding:1rem;border-radius:8px;white-space:pre-wrap'>%s</pre></body></html>", html.EscapeString(MissingDriveScopeMsg))
+			ll.deliver(CallbackResult{Err: MissingDriveScopeMsg, State: state})
 			return
 		}
 

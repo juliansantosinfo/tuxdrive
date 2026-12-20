@@ -600,4 +600,48 @@ describe('TuxDrive Web UI', () => {
 
     expect(within(dialog).getByText('Salvo no cofre criptografado ✓')).toBeInTheDocument();
   });
+
+  it('traduz ACCESS_TOKEN_SCOPE_INSUFFICIENT e abre Reconectar já em modo Google com a pasta da conta', async () => {
+    const user = userEvent.setup();
+    setupMockFetch({
+      accounts: [
+        makeAccount({
+          id: 'acc_google',
+          email: 'julian.santos.info@gmail.com',
+          displayName: 'Julian Santos',
+          provider: 'google',
+          localRootPath: '/home/julian/TuxDrive/google',
+          googleDocsMode: 'export_office',
+          status: 'needs_reauth',
+          lastError: 'googleapi: Error 403: Request had insufficient authentication scopes. ACCESS_TOKEN_SCOPE_INSUFFICIENT',
+        }),
+      ],
+      settings: makeSettings({
+        oauthClientId: 'saved-id.apps.googleusercontent.com',
+        hasOauthClientSecret: true,
+      }),
+    });
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(
+      within(alert).getByText(
+        /Faltou marcar a permissão do Google Drive durante o login\. Clique em Reconectar/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: 'Reconectar' }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(
+      within(dialog).getByText('Reconectar julian.santos.info@gmail.com'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Pasta no computador')).toHaveValue(
+      '/home/julian/TuxDrive/google',
+    );
+    expect(
+      within(dialog).getByText(/Atenção na tela do Google: marque a caixinha/i),
+    ).toBeInTheDocument();
+  });
 });

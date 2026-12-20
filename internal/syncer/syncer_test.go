@@ -338,3 +338,52 @@ func TestRealRootIDAndSharedWithMeExternalParent(t *testing.T) {
 		t.Fatalf("expected compartilhado.txt under Compartilhados comigo: %v", err)
 	}
 }
+
+func TestInsufficientScopeTransitionsToNeedsReauth(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	vault, err := crypto.OpenVault(filepath.Join(tmp, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
+	}))
+	defer mockDrive.Close()
+
+	eng := NewEngine(st, vault, nil)
+	acc := store.Account{
+		ID:               "acc_scope_err",
+		Email:            "scope@gmail.com",
+		DisplayName:      "Scope User",
+		Provider:         "google",
+		APIBaseURL:       mockDrive.URL + "/drive/v3",
+		LocalRootPath:    filepath.Join(tmp, "scope_root"),
+		Status:           "active",
+		GoogleDocsMode:   "shortcut",
+		SyncMyDrive:      true,
+		SyncSharedWithMe: true,
+		SyncSharedDrives: true,
+	}
+	tokRaw, _ := json.Marshal(map[string]any{"access_token": "tok", "token_type": "Bearer"})
+	acc.TokenCiphertext, _ = vault.Encrypt(tokRaw)
+	if err := st.CreateAccount(acc); err != nil {
+		t.Fatal(err)
+	}
+
+	err = eng.SyncAccount(ctx, acc.ID)
+	if err == nil || !strings.Contains(err.Error(), "Permissão insuficiente no Google Drive") {
+		t.Fatalf("expected friendly insufficient scope error, got: %v", err)
+	}
+	updated, _ := st.GetAccount(acc.ID)
+	if updated.Status != "needs_reauth" {
+		t.Fatalf("expected account status needs_reauth, got %s", updated.Status)
+	}
+}
