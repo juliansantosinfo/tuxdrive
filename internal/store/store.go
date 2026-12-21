@@ -452,6 +452,57 @@ func (s *Store) ListSyncItems(accountID string) ([]SyncItem, error) {
 	return out, rows.Err()
 }
 
+// SearchSyncItems performs a case-insensitive local SQLite search over sync_items.
+func (s *Store) SearchSyncItems(accountID, query, section string, limit int) ([]SyncItem, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	escaped := strings.ToLower(strings.TrimSpace(query))
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
+	pattern := "%" + escaped + "%"
+
+	q := `
+		SELECT id, account_id, section, shared_drive_id, drive_file_id, parent_drive_id,
+			local_rel_path, remote_name, mime_type, web_view_link, is_folder, is_google_doc,
+			baseline_md5, baseline_local_size, baseline_local_mtime_ns,
+			baseline_remote_version, baseline_remote_mtime, sync_state, error_message, updated_at
+		FROM sync_items
+		WHERE account_id = ? AND (LOWER(remote_name) LIKE ? ESCAPE '\' OR LOWER(local_rel_path) LIKE ? ESCAPE '\')`
+	args := []any{accountID, pattern, pattern}
+
+	if sec := strings.TrimSpace(section); sec != "" {
+		q += ` AND section = ?`
+		args = append(args, sec)
+	}
+	q += ` ORDER BY is_folder DESC, remote_name COLLATE NOCASE ASC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SyncItem
+	for rows.Next() {
+		it, err := scanSyncItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	if out == nil {
+		out = []SyncItem{}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetSyncItemByDriveID(accountID, driveFileID string) (SyncItem, error) {
 	row := s.db.QueryRow(`
 		SELECT id, account_id, section, shared_drive_id, drive_file_id, parent_drive_id,
@@ -641,6 +692,40 @@ func (s *Store) ListActivity(limit int, accountID string) ([]ActivityEntry, erro
 		out = []ActivityEntry{}
 	}
 	return out, rows.Err()
+}
+
+// PruneActivity deletes activity_log rows older than maxAgeDays and trims excess rows above maxRows.
+func (s *Store) PruneActivity(maxAgeDays, maxRows int) (int64, error) {
+	if maxAgeDays <= 0 {
+		maxAgeDays = 30
+	}
+	if maxRows <= 0 {
+		maxRows = 10000
+	}
+
+	var total int64
+	resAge, err := s.db.Exec(
+		`DELETE FROM activity_log WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)`,
+		fmt.Sprintf("-%d days", maxAgeDays),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := resAge.RowsAffected(); err == nil {
+		total += n
+	}
+
+	resRows, err := s.db.Exec(
+		`DELETE FROM activity_log WHERE id NOT IN (SELECT id FROM activity_log ORDER BY id DESC LIMIT ?)`,
+		maxRows,
+	)
+	if err != nil {
+		return total, err
+	}
+	if n, err := resRows.RowsAffected(); err == nil {
+		total += n
+	}
+	return total, nil
 }
 
 // GetStatusSummary computes daemon-wide counts.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -847,5 +848,123 @@ func TestScheduleValidationAndPrometheusMetrics(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on remote /metrics with Bearer, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestExplorerSearchFoldersUploadAndDelete(t *testing.T) {
+	h, _ := setupTestServer(t)
+
+	// Connect simulator account
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/start", strings.NewReader(`{"provider":"simulator","email":"explorer@sim.local"}`))
+	req.Host = "127.0.0.1:58384"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/start failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startOut struct {
+		Account store.Account `json:"account"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startOut)
+	accID := startOut.Account.ID
+
+	// 1. Create folder with invalid name -> 400 INVALID_NAME
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+accID+"/folders", strings.NewReader(`{"section":"my_drive","parentId":"root","name":"../evil"}`))
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid folder name, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Create valid folder -> 201 Created
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+accID+"/folders", strings.NewReader(`{"section":"my_drive","parentId":"root","name":"Projetos"}`))
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create folder failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var folderResp struct {
+		Item syncer.TreeItem `json:"item"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &folderResp)
+	if folderResp.Item.Name != "Projetos" || !folderResp.Item.IsFolder || folderResp.Item.Section != "my_drive" {
+		t.Fatalf("unexpected folder item: %+v", folderResp.Item)
+	}
+
+	// 3. Streaming multipart upload into the new folder -> 201 Created
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("section", "my_drive")
+	_ = mw.WriteField("parentId", folderResp.Item.DriveFileID)
+	fw, _ := mw.CreateFormFile("file", "notas_100%.txt")
+	_, _ = fw.Write([]byte("conteudo streaming"))
+	_ = mw.Close()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+accID+"/files/upload", &body)
+	req.Host = "127.0.0.1:58384"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("file upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploadResp struct {
+		Item syncer.TreeItem `json:"item"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &uploadResp)
+	if uploadResp.Item.Name != "notas_100%.txt" || uploadResp.Item.DriveFileID == "" {
+		t.Fatalf("unexpected upload item: %+v", uploadResp.Item)
+	}
+
+	// 4. Global search finds uploaded file
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/accounts/"+accID+"/search?q=100%25&section=my_drive&limit=10", nil)
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var searchResp struct {
+		Query     string            `json:"query"`
+		Items     []syncer.TreeItem `json:"items"`
+		Truncated bool              `json:"truncated"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &searchResp)
+	if len(searchResp.Items) != 1 || searchResp.Items[0].DriveFileID != uploadResp.Item.DriveFileID {
+		t.Fatalf("unexpected search results: %+v", searchResp)
+	}
+
+	// 5. Reject deleting "root" -> 400
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/"+accID+"/files/root", nil)
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting root, got %d", rec.Code)
+	}
+
+	// 6. Delete uploaded file -> 200 and removed from sync_items
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/"+accID+"/files/"+uploadResp.Item.DriveFileID, nil)
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete file failed: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/accounts/"+accID+"/search?q=notas_100%25", nil)
+	req.Host = "127.0.0.1:58384"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search after delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var afterDel struct {
+		Items []syncer.TreeItem `json:"items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &afterDel)
+	if len(afterDel.Items) != 0 {
+		t.Fatalf("expected deleted file to be removed from sync_items, got %+v", afterDel.Items)
 	}
 }

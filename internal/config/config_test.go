@@ -8,8 +8,8 @@ import (
 )
 
 func TestVersionAndDefaults(t *testing.T) {
-	if Version != "1.4.3" {
-		t.Fatalf("Version = %q, want 1.4.3", Version)
+	if Version != "1.4.4" {
+		t.Fatalf("Version = %q, want 1.4.4", Version)
 	}
 	if !strings.HasSuffix(DefaultListenAddr, ":58384") {
 		t.Fatalf("DefaultListenAddr = %q, want :58384", DefaultListenAddr)

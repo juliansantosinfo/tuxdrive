@@ -8,6 +8,7 @@ import type {
   AuthStartResponse,
   Conflict,
   ConflictResolution,
+  CreateFolderRequest,
   DaemonStatus,
   DiskCheckResult,
   GlobalSettings,
@@ -16,7 +17,10 @@ import type {
   PanelAuthStatus,
   RelocateAccountRequest,
   RelocateAccountResponse,
+  SearchResponse,
   SelectiveSyncRequest,
+  TrashFileResponse,
+  TreeItem,
   TreeResponse,
   TreeSection,
 } from '../types/api';
@@ -35,13 +39,14 @@ export class ApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
+  const headers = new Headers(init?.headers);
+  if (!(init?.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   try {
     res = await fetch(path, {
       ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
+      headers,
     });
   } catch {
     throw new ApiError(
@@ -178,6 +183,47 @@ export const api = {
   getTree: (accountId: string, section: TreeSection, parentId = 'root') =>
     request<TreeResponse>(
       `/api/v1/accounts/${encodeURIComponent(accountId)}/tree?section=${encodeURIComponent(section)}&parentId=${encodeURIComponent(parentId)}`,
+    ),
+
+  searchDrive: (accountId: string, q: string, section?: TreeSection, limit = 50) => {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    if (section) params.set('section', section);
+    return request<SearchResponse>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/search?${params.toString()}`,
+    );
+  },
+
+  createFolder: (accountId: string, payload: CreateFolderRequest) =>
+    request<{ item: TreeItem & { section?: TreeSection } }>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/folders`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  uploadFile: (
+    accountId: string,
+    payload: { section: TreeSection; parentId: string; driveId?: string; file: File },
+  ) => {
+    const formData = new FormData();
+    formData.append('section', payload.section);
+    formData.append('parentId', payload.parentId);
+    if (payload.driveId) formData.append('driveId', payload.driveId);
+    formData.append('file', payload.file);
+    return request<{ item: TreeItem & { section?: TreeSection } }>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/files/upload`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    );
+  },
+
+  trashFile: (accountId: string, driveFileId: string) =>
+    request<TrashFileResponse>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(driveFileId)}`,
+      { method: 'DELETE' },
     ),
 
   updateSelectiveSync: (accountId: string, payload: SelectiveSyncRequest) =>

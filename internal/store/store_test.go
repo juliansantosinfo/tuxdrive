@@ -78,3 +78,68 @@ func TestStoreSettingsAccountsAndSyncItems(t *testing.T) {
 		t.Fatalf("DeleteSyncItem: %v", err)
 	}
 }
+
+func TestSearchSyncItemsAndPruneActivity(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tuxdrive.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	acc := Account{
+		ID:             "acc_s",
+		Email:          "search@example.com",
+		DisplayName:    "Search",
+		Provider:       "simulator",
+		LocalRootPath:  t.TempDir(),
+		Status:         "active",
+		GoogleDocsMode: "shortcut",
+		SyncMyDrive:    true,
+	}
+	if err := st.CreateAccount(acc); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	items := []SyncItem{
+		{AccountID: "acc_s", Section: "my_drive", DriveFileID: "f1", LocalRelPath: "Meu Drive/100%_Report.pdf", RemoteName: "100%_Report.pdf", SyncState: "synced"},
+		{AccountID: "acc_s", Section: "my_drive", DriveFileID: "f2", LocalRelPath: "Meu Drive/1000_Report.pdf", RemoteName: "1000_Report.pdf", SyncState: "synced"},
+		{AccountID: "acc_s", Section: "my_drive", DriveFileID: "d1", LocalRelPath: "Meu Drive/Reports", RemoteName: "Reports", IsFolder: true, SyncState: "synced"},
+		{AccountID: "acc_s", Section: "shared_with_me", DriveFileID: "f3", LocalRelPath: "Compartilhados comigo/Report_Shared.docx", RemoteName: "Report_Shared.docx", SyncState: "synced"},
+	}
+	for _, it := range items {
+		if err := st.UpsertSyncItem(it); err != nil {
+			t.Fatalf("UpsertSyncItem: %v", err)
+		}
+	}
+
+	// Escape % and _ properly (should only match 100%_Report.pdf, not 1000_Report.pdf)
+	res, err := st.SearchSyncItems("acc_s", "100%_", "", 50)
+	if err != nil || len(res) != 1 || res[0].DriveFileID != "f1" {
+		t.Fatalf("SearchSyncItems escape failed: got %+v, err=%v", res, err)
+	}
+
+	// Case-insensitive + folder first + section filter
+	res, err = st.SearchSyncItems("acc_s", "report", "my_drive", 2)
+	if err != nil || len(res) != 2 || !res[0].IsFolder {
+		t.Fatalf("SearchSyncItems section/order failed: got %+v, err=%v", res, err)
+	}
+
+	// PruneActivity: insert old row + 5 recent rows, prune to maxAgeDays=30 and maxRows=3
+	if _, err := st.db.Exec(`INSERT INTO activity_log (account_id, action, severity, item_path, message, created_at) VALUES ('acc_s', 'upload', 'info', 'old', 'old', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-45 days'))`); err != nil {
+		t.Fatalf("insert old activity: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := st.AddActivity(ActivityEntry{AccountID: "acc_s", Action: "upload", Severity: "success", Message: "recent"}); err != nil {
+			t.Fatalf("AddActivity: %v", err)
+		}
+	}
+	deleted, err := st.PruneActivity(30, 3)
+	if err != nil || deleted != 3 {
+		t.Fatalf("PruneActivity = (%d, %v), want (3, nil)", deleted, err)
+	}
+	remaining, err := st.ListActivity(50, "acc_s")
+	if err != nil || len(remaining) != 3 {
+		t.Fatalf("ListActivity after prune = %d, want 3 (err=%v)", len(remaining), err)
+	}
+}

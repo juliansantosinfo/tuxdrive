@@ -170,7 +170,12 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = (init?.method || 'GET').toUpperCase();
-      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      const body =
+        init?.body instanceof FormData
+          ? init.body
+          : init?.body
+            ? JSON.parse(init.body as string)
+            : undefined;
       state.calls.push({ method, url, body });
 
       const json = (data: unknown, status = 200) =>
@@ -291,6 +296,71 @@ function setupMockFetch(initial: Partial<MockBackendState> = {}): MockBackendSta
           parentId,
           items,
         });
+      }
+
+      if (url.startsWith('/api/v1/accounts/') && url.includes('/search?')) {
+        const u = new URL(url, 'http://127.0.0.1');
+        const q = (u.searchParams.get('q') || '').trim().toLowerCase();
+        const items = state.treeItems
+          .filter((it) => it.name.toLowerCase().includes(q))
+          .map((it) => ({
+            ...it,
+            section: (it as TreeItem & { section?: string }).section || 'my_drive',
+          }));
+        return json({
+          query: q,
+          section: u.searchParams.get('section') || '',
+          items,
+          truncated: false,
+        });
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+\/folders$/) && method === 'POST') {
+        const created: TreeItem = {
+          driveFileId: `fld_new_${state.treeItems.length + 1}`,
+          parentId: body.parentId || 'root',
+          name: body.name,
+          mimeType: 'application/vnd.google-apps.folder',
+          isFolder: true,
+          isGoogleDoc: false,
+          sizeBytes: 0,
+          modifiedTime: '2026-12-21T10:00:00Z',
+          webViewLink: `https://drive.google.com/drive/folders/fld_new_${state.treeItems.length + 1}`,
+          selected: true,
+          syncState: 'synced',
+          localRelPath: `Meu Drive/${body.name}`,
+        };
+        state.treeItems.push(created);
+        return json({ item: { ...created, section: body.section } }, 201);
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+\/files\/upload$/) && method === 'POST') {
+        const fd = body as FormData;
+        const file = fd.get('file') as File;
+        const parentId = (fd.get('parentId') as string) || 'root';
+        const section = (fd.get('section') as string) || 'my_drive';
+        const created: TreeItem = {
+          driveFileId: `file_up_${state.treeItems.length + 1}`,
+          parentId,
+          name: file?.name || 'upload.bin',
+          mimeType: file?.type || 'application/octet-stream',
+          isFolder: false,
+          isGoogleDoc: false,
+          sizeBytes: file?.size || 128,
+          modifiedTime: '2026-12-21T10:05:00Z',
+          webViewLink: `https://drive.google.com/file/d/file_up_${state.treeItems.length + 1}`,
+          selected: true,
+          syncState: 'synced',
+          localRelPath: `Meu Drive/${file?.name || 'upload.bin'}`,
+        };
+        state.treeItems.push(created);
+        return json({ item: { ...created, section } }, 201);
+      }
+
+      if (url.match(/^\/api\/v1\/accounts\/[^/]+\/files\/[^/]+$/) && method === 'DELETE') {
+        const driveFileId = decodeURIComponent(url.split('/').pop() || '');
+        state.treeItems = state.treeItems.filter((it) => it.driveFileId !== driveFileId);
+        return json({ trashed: true, driveFileId });
       }
 
       if (url.endsWith('/selective-sync') && method === 'PUT') {
@@ -1283,5 +1353,121 @@ describe('TuxDrive Web UI', () => {
     expect(
       await screen.findByText('O que fazer com as cópias locais das pastas desmarcadas?'),
     ).toBeInTheDocument();
+  });
+
+  it('realiza busca global no Drive e navega até a pasta do item via Ir para pasta', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({
+      accounts: [makeAccount()],
+      treeItems: [
+        {
+          driveFileId: 'fld_fin',
+          parentId: 'root',
+          name: 'Financeiro',
+          mimeType: 'application/vnd.google-apps.folder',
+          isFolder: true,
+          isGoogleDoc: false,
+          sizeBytes: 0,
+          modifiedTime: '2026-12-21T08:00:00Z',
+          webViewLink: 'https://drive.google.com/drive/folders/fld_fin',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Compartilhados comigo/Financeiro',
+          section: 'shared_with_me',
+        } as TreeItem,
+        {
+          driveFileId: 'file_balanco',
+          parentId: 'fld_fin',
+          name: 'balanco-2026.pdf',
+          mimeType: 'application/pdf',
+          isFolder: false,
+          isGoogleDoc: false,
+          sizeBytes: 4096,
+          modifiedTime: '2026-12-21T09:00:00Z',
+          webViewLink: 'https://drive.google.com/file/d/file_balanco',
+          selected: true,
+          syncState: 'synced',
+          localRelPath: 'Compartilhados comigo/Financeiro/balanco-2026.pdf',
+          section: 'shared_with_me',
+        } as TreeItem,
+      ],
+    });
+
+    render(<App />);
+    await screen.findByText('Financeiro');
+
+    await user.click(screen.getByRole('button', { name: 'Todo o Drive' }));
+    const searchInput = screen.getByLabelText('Filtrar pastas e arquivos por nome');
+    await user.type(searchInput, 'balanco');
+
+    expect(await screen.findByText('balanco-2026.pdf')).toBeInTheDocument();
+    expect(
+      state.calls.some((c) => c.url.includes('/api/v1/accounts/acc_01/search?q=balanco')),
+    ).toBe(true);
+
+    const searchContainer = screen.getByLabelText('Resultados da busca global no Drive');
+    expect(within(searchContainer).getByText('Compartilhados comigo')).toBeInTheDocument();
+
+    await user.click(within(searchContainer).getByRole('button', { name: 'Ir para pasta' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'Compartilhados comigo' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.getByText('balanco-2026.pdf')).toBeInTheDocument();
+    });
+  });
+
+  it('cria nova pasta, envia arquivo via FormData e move item para a lixeira com confirmação', async () => {
+    const user = userEvent.setup();
+    const state = setupMockFetch({ accounts: [makeAccount()] });
+
+    render(<App />);
+    await screen.findByText('Projetos 2026');
+
+    // 1. Criar Nova Pasta
+    await user.click(screen.getByRole('button', { name: 'Nova Pasta' }));
+    const folderDialog = screen.getByRole('dialog');
+    await user.type(within(folderDialog).getByLabelText('Nome da pasta'), 'Contratos 2026');
+    await user.click(within(folderDialog).getByRole('button', { name: 'Criar Pasta' }));
+
+    expect(await screen.findByText('Contratos 2026')).toBeInTheDocument();
+    expect(
+      state.calls.some(
+        (c) =>
+          c.url === '/api/v1/accounts/acc_01/folders' &&
+          c.method === 'POST' &&
+          (c.body as { name: string }).name === 'Contratos 2026',
+      ),
+    ).toBe(true);
+
+    // 2. Enviar Arquivo via FormData
+    const fileInput = screen.getByLabelText('Selecionar arquivo para enviar') as HTMLInputElement;
+    const testFile = new File(['conteudo teste'], 'nota-fiscal.txt', { type: 'text/plain' });
+    await user.upload(fileInput, testFile);
+
+    expect(await screen.findByText('nota-fiscal.txt')).toBeInTheDocument();
+    const uploadCall = state.calls.find(
+      (c) => c.url === '/api/v1/accounts/acc_01/files/upload' && c.method === 'POST',
+    );
+    expect(uploadCall).toBeDefined();
+    expect(uploadCall?.body).toBeInstanceOf(FormData);
+    expect(((uploadCall?.body as FormData).get('file') as File).name).toBe('nota-fiscal.txt');
+
+    // 3. Mover para Lixeira com confirmação explícita
+    await user.click(screen.getByRole('button', { name: 'Mover nota-fiscal.txt para lixeira' }));
+    const trashDialog = screen.getByRole('dialog');
+    expect(within(trashDialog).getByText('Mover para a lixeira?')).toBeInTheDocument();
+    await user.click(within(trashDialog).getByRole('button', { name: 'Mover para Lixeira' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('nota-fiscal.txt')).not.toBeInTheDocument();
+      expect(
+        state.calls.some(
+          (c) => c.url.startsWith('/api/v1/accounts/acc_01/files/') && c.method === 'DELETE',
+        ),
+      ).toBe(true);
+    });
   });
 });

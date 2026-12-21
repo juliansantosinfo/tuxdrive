@@ -430,6 +430,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if simRunning {
 		simURL = "http://" + s.Engine.Simulator.Addr
 	}
+	watcherDegraded, watcherWarning := s.Engine.WatcherStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":               config.Version,
 		"uptimeSeconds":         int64(time.Since(s.StartedAt).Seconds()),
@@ -439,6 +440,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"oauthConfigured":       oauthSource != "none",
 		"builtinOauthAvailable": config.HasBuiltinOAuth(),
 		"oauthSource":           oauthSource,
+		"watcherDegraded":       watcherDegraded,
+		"watcherWarning":        watcherWarning,
 		"summary":               sum,
 	})
 }
@@ -1162,6 +1165,23 @@ func (s *Server) handleAccountSubroutes(w http.ResponseWriter, r *http.Request) 
 
 	action := parts[1]
 	switch action {
+	case "search":
+		s.handleAccountSearch(w, r, accountID)
+		return
+	case "folders":
+		s.handleAccountCreateFolder(w, r, accountID)
+		return
+	case "files":
+		if len(parts) == 3 && parts[2] == "upload" {
+			s.handleAccountFileUpload(w, r, accountID)
+			return
+		}
+		if len(parts) == 3 {
+			s.handleAccountFileDelete(w, r, accountID, parts[2])
+			return
+		}
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Endpoint não encontrado.")
+		return
 	case "sync":
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST.")

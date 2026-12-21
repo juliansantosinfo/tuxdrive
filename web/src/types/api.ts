@@ -203,6 +203,27 @@ export interface TreeResponse {
   items: TreeItem[];
 }
 
+export type SearchItem = TreeItem & { section: TreeSection };
+
+export interface SearchResponse {
+  query: string;
+  section: string;
+  items: SearchItem[];
+  truncated: boolean;
+}
+
+export interface CreateFolderRequest {
+  section: TreeSection;
+  parentId: string;
+  name: string;
+  driveId?: string;
+}
+
+export interface TrashFileResponse {
+  trashed: boolean;
+  driveFileId: string;
+}
+
 export interface SelectiveSyncRule {
   section: TreeSection;
   driveFolderId: string;

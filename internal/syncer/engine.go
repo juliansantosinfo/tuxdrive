@@ -39,6 +39,7 @@ const (
 type TreeItem struct {
 	DriveFileID  string `json:"driveFileId"`
 	ParentID     string `json:"parentId"`
+	Section      string `json:"section,omitempty"`
 	Name         string `json:"name"`
 	MimeType     string `json:"mimeType"`
 	IsFolder     bool   `json:"isFolder"`
@@ -80,12 +81,14 @@ type Engine struct {
 	transferBytesDown  atomic.Int64
 	transferErrors     atomic.Int64
 	schedulePaused     atomic.Bool
+	watcherDegraded    atomic.Bool
 
-	mu       sync.Mutex
-	accLocks map[string]*sync.Mutex
-	watchers map[string]context.CancelFunc
-	daemonMu sync.Mutex
-	stopCh   chan struct{}
+	mu             sync.Mutex
+	accLocks       map[string]*sync.Mutex
+	watchers       map[string]context.CancelFunc
+	watcherWarning string
+	daemonMu       sync.Mutex
+	stopCh         chan struct{}
 }
 
 func NewEngine(st *store.Store, vault *crypto.Vault, sim *drive.Simulator) *Engine {
@@ -134,6 +137,19 @@ func (e *Engine) accountMutex(accountID string) *sync.Mutex {
 	return m
 }
 
+// WatcherStatus reports whether any fsnotify watcher degraded to periodic polling.
+func (e *Engine) WatcherStatus() (bool, string) {
+	e.mu.Lock()
+	warn := e.watcherWarning
+	e.mu.Unlock()
+	return e.watcherDegraded.Load(), warn
+}
+
+// MoveToLocalTrash safely moves a local file to .tuxdrive/trash without permanent deletion.
+func (e *Engine) MoveToLocalTrash(acc store.Account, relPath string) error {
+	return e.moveToLocalTrash(acc, relPath)
+}
+
 // Start launches the periodic sync loop and local fsnotify watchers for all active accounts.
 func (e *Engine) Start(ctx context.Context) {
 	accounts, err := e.Store.ListAccounts()
@@ -148,6 +164,20 @@ func (e *Engine) Start(ctx context.Context) {
 			}
 		}
 	}
+
+	go func() {
+		_, _ = e.Store.PruneActivity(30, 10000)
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = e.Store.PruneActivity(30, 10000)
+			}
+		}
+	}()
 
 	go func() {
 		for {
@@ -203,6 +233,45 @@ func (e *Engine) EnsureAccountDirs(acc store.Account) error {
 	return nil
 }
 
+func isInotifyLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EMFILE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no space left on device") || strings.Contains(msg, "too many open files")
+}
+
+func (e *Engine) markWatcherDegraded(accountID string, err error) {
+	warnMsg := fmt.Sprintf("Limite de watches do inotify atingido (%v); usando polling periódico como fallback. Para aumentar: sudo sysctl -w fs.inotify.max_user_watches=524288", err)
+	e.mu.Lock()
+	alreadyDegraded := e.watcherDegraded.Swap(true)
+	e.watcherWarning = warnMsg
+	e.mu.Unlock()
+	if !alreadyDegraded {
+		e.logAndPublish(accountID, "sync_error", "warning", "", warnMsg, 0)
+	}
+}
+
+func addWatcherDirsRecursive(w *fsnotify.Watcher, root string) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || !d.IsDir() {
+			return nil
+		}
+		if d.Name() == InternalDir {
+			return filepath.SkipDir
+		}
+		if err := w.Add(p); err != nil {
+			if isInotifyLimitError(err) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // StartWatcher starts a recursive fsnotify watcher for an account's local root path.
 func (e *Engine) StartWatcher(parentCtx context.Context, acc store.Account) {
 	e.StopWatcher(acc.ID)
@@ -212,20 +281,18 @@ func (e *Engine) StartWatcher(parentCtx context.Context, acc store.Account) {
 
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
+		if isInotifyLimitError(err) {
+			e.markWatcherDegraded(acc.ID, err)
+		}
 		return
 	}
 
 	// Add root and existing subdirectories (skipping .tuxdrive)
-	_ = filepath.WalkDir(acc.LocalRootPath, func(p string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
-			return nil
-		}
-		if d.Name() == InternalDir {
-			return filepath.SkipDir
-		}
-		_ = w.Add(p)
-		return nil
-	})
+	if err := addWatcherDirsRecursive(w, acc.LocalRootPath); err != nil && isInotifyLimitError(err) {
+		e.markWatcherDegraded(acc.ID, err)
+		_ = w.Close()
+		return
+	}
 
 	wCtx, cancel := context.WithCancel(parentCtx)
 	e.mu.Lock()
@@ -264,14 +331,21 @@ func (e *Engine) StartWatcher(parentCtx context.Context, acc store.Account) {
 				}
 				if ev.Has(fsnotify.Create) {
 					if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-						_ = w.Add(ev.Name)
+						if addErr := addWatcherDirsRecursive(w, ev.Name); addErr != nil && isInotifyLimitError(addErr) {
+							e.markWatcherDegraded(acc.ID, addErr)
+							return
+						}
 					}
 				}
 				if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Write) || ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 					trigger()
 				}
-			case _, ok := <-w.Errors:
+			case wErr, ok := <-w.Errors:
 				if !ok {
+					return
+				}
+				if isInotifyLimitError(wErr) {
+					e.markWatcherDegraded(acc.ID, wErr)
 					return
 				}
 			}

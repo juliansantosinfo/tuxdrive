@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -10,14 +18,23 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  FolderPlus,
   LayoutGrid,
   LayoutList,
   Loader2,
   Search,
   Square,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { Account, SelectiveSyncRule, TreeItem, TreeSection } from '../types/api';
+import type {
+  Account,
+  SearchItem,
+  SelectiveSyncRule,
+  TreeItem,
+  TreeSection,
+} from '../types/api';
 import { formatBytes, formatDateTime, humanizeSyncError } from '../utils/format';
 import { Modal } from './Modal';
 
@@ -102,6 +119,23 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
   const [sortBy, setSortBy] = useState<SortBy>('name');
   const [sortDir, setSortDir] = useState<SortDir>('asc');
 
+  // Global search state
+  const [searchScope, setSearchScope] = useState<'local' | 'global'>('local');
+  const [searchResults, setSearchResults] = useState<SearchItem[]>([]);
+  const [searchTruncated, setSearchTruncated] = useState(false);
+  const [searchingGlobal, setSearchingGlobal] = useState(false);
+  const skipNextSectionResetRef = useRef(false);
+
+  // File/folder action states
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderError, setNewFolderError] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const [trashTarget, setTrashTarget] = useState<TreeItem | null>(null);
+  const [trashing, setTrashing] = useState(false);
+
   // Pending selection changes keyed by driveFolderId
   const [pendingChanges, setPendingChanges] = useState<Record<string, SelectiveSyncRule>>({});
   const [uncheckModalOpen, setUncheckModalOpen] = useState(false);
@@ -133,6 +167,10 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
   );
 
   useEffect(() => {
+    if (skipNextSectionResetRef.current) {
+      skipNextSectionResetRef.current = false;
+      return;
+    }
     const label = SECTIONS.find((s) => s.id === section)?.label ?? 'Meu Drive';
     setBreadcrumbs([{ id: 'root', name: label }]);
     setItemsByParent({});
@@ -141,6 +179,43 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
     setFilter('');
     void loadParent(section, 'root');
   }, [account.id, section, loadParent]);
+
+  useEffect(() => {
+    if (searchScope !== 'global') return;
+    const q = filter.trim();
+    if (q.length < 2) {
+      setSearchResults([]);
+      setSearchTruncated(false);
+      setSearchingGlobal(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearchingGlobal(true);
+      setError('');
+      try {
+        const res = await api.searchDrive(account.id, q);
+        if (cancelled) return;
+        setSearchResults(res.items ?? []);
+        setSearchTruncated(Boolean(res.truncated));
+      } catch (err) {
+        if (cancelled) return;
+        setError(
+          err instanceof Error
+            ? humanizeSyncError(err.message)
+            : 'Erro ao pesquisar no Google Drive.',
+        );
+      } finally {
+        if (!cancelled) setSearchingGlobal(false);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [account.id, filter, searchScope]);
 
   const handleEnableSection = async () => {
     try {
@@ -275,6 +350,114 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
       }
       return next;
     });
+  };
+
+  const handleGoToSearchResult = (item: SearchItem) => {
+    const targetSection = item.section || 'my_drive';
+    const secLabel = SECTIONS.find((s) => s.id === targetSection)?.label ?? 'Meu Drive';
+    const targetId = item.isFolder ? item.driveFileId : item.parentId || 'root';
+    const targetCrumbs: Crumb[] =
+      targetId === 'root'
+        ? [{ id: 'root', name: secLabel }]
+        : [
+            { id: 'root', name: secLabel },
+            {
+              id: targetId,
+              name: item.isFolder
+                ? item.name
+                : item.localRelPath?.split('/').slice(-2, -1)[0] || 'Pasta',
+            },
+          ];
+
+    setSearchScope('local');
+    setFilter('');
+    setBreadcrumbs(targetCrumbs);
+    if (targetSection !== section) {
+      skipNextSectionResetRef.current = true;
+      setItemsByParent({});
+      setExpandedIds({});
+      setPendingChanges({});
+      setSection(targetSection);
+    }
+    void loadParent(targetSection, targetId);
+  };
+
+  const handleCreateFolder = async () => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      setNewFolderError('Informe o nome da pasta.');
+      return;
+    }
+    if (trimmed === '.' || trimmed === '..' || trimmed.includes('/') || trimmed.includes('\\')) {
+      setNewFolderError('O nome da pasta não pode conter /, \\ ou ..');
+      return;
+    }
+
+    setCreatingFolder(true);
+    setNewFolderError('');
+    try {
+      await api.createFolder(account.id, {
+        section,
+        parentId: currentRootId,
+        name: trimmed,
+      });
+      setNewFolderOpen(false);
+      setNewFolderName('');
+      await loadParent(section, currentRootId);
+    } catch (err) {
+      setNewFolderError(
+        err instanceof Error ? humanizeSyncError(err.message) : 'Erro ao criar pasta.',
+      );
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setUploading(true);
+    setError('');
+    try {
+      await api.uploadFile(account.id, {
+        section,
+        parentId: currentRootId,
+        file,
+      });
+      await loadParent(section, currentRootId);
+    } catch (err) {
+      setError(
+        err instanceof Error ? humanizeSyncError(err.message) : 'Erro ao enviar arquivo.',
+      );
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleConfirmTrash = async () => {
+    if (!trashTarget) return;
+    const targetId = trashTarget.driveFileId;
+    setTrashing(true);
+    setError('');
+    try {
+      await api.trashFile(account.id, targetId);
+      setTrashTarget(null);
+      if (searchScope === 'global') {
+        setSearchResults((prev) => prev.filter((it) => it.driveFileId !== targetId));
+      }
+      await loadParent(section, currentRootId);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? humanizeSyncError(err.message)
+          : 'Erro ao mover item para a lixeira.',
+      );
+      setTrashTarget(null);
+    } finally {
+      setTrashing(false);
+    }
   };
 
   const pendingList = useMemo(() => Object.values(pendingChanges), [pendingChanges]);
@@ -427,6 +610,16 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
               )}
+              <button
+                type="button"
+                aria-label={`Mover ${item.name} para lixeira`}
+                title="Mover para lixeira"
+                onClick={() => setTrashTarget(item)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden md:inline">Lixeira</span>
+              </button>
             </div>
           </div>
 
@@ -524,18 +717,32 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
 
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
                 <SyncStateBadge state={item.syncState} isGoogleDoc={item.isGoogleDoc} />
-                {isSafeHttpUrl(item.webViewLink) && (
-                  <a
-                    href={item.webViewLink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                <div className="flex items-center gap-1">
+                  {isSafeHttpUrl(item.webViewLink) && (
+                    <a
+                      href={item.webViewLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                    >
+                      Abrir na web
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`Mover ${item.name} para lixeira`}
+                    title="Mover para lixeira"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setTrashTarget(item);
+                    }}
+                    className="inline-flex items-center rounded-md p-1 text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
                   >
-                    Abrir na web
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             </div>
           );
@@ -604,13 +811,48 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
             </button>
           </div>
 
+          <div
+            role="group"
+            aria-label="Escopo da busca"
+            className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800"
+          >
+            <button
+              type="button"
+              aria-pressed={searchScope === 'local'}
+              onClick={() => setSearchScope('local')}
+              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                searchScope === 'local'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              Pasta atual
+            </button>
+            <button
+              type="button"
+              aria-pressed={searchScope === 'global'}
+              onClick={() => setSearchScope('global')}
+              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                searchScope === 'global'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              Todo o Drive
+            </button>
+          </div>
+
           <div className="relative w-full sm:w-64">
             <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" aria-hidden="true" />
             <input
               type="search"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="Filtrar por nome..."
+              placeholder={
+                searchScope === 'global'
+                  ? 'Buscar em todo o Drive...'
+                  : 'Filtrar por nome...'
+              }
               aria-label="Filtrar pastas e arquivos por nome"
               className="w-full rounded-xl border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
@@ -697,6 +939,41 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              onClick={() => {
+                setNewFolderName('');
+                setNewFolderError('');
+                setNewFolderOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-50 dark:border-blue-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-blue-950/50"
+            >
+              <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              Nova Pasta
+            </button>
+            <input
+              ref={uploadInputRef}
+              type="file"
+              hidden
+              aria-label="Selecionar arquivo para enviar"
+              onChange={(e) => void handleFileUpload(e)}
+            />
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => uploadInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
+            >
+              {uploading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {uploading ? 'Enviando...' : 'Enviar Arquivo'}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
               disabled={visibleCurrentFolders.length === 0}
               onClick={() => batchSelectVisibleFolders(true)}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -723,8 +1000,101 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
         </div>
       )}
 
-      {/* Tree / Grid Container */}
-      {viewMode === 'list' ? (
+      {/* Global Search Results OR Tree / Grid Container */}
+      {searchScope === 'global' ? (
+        <div
+          aria-label="Resultados da busca global no Drive"
+          className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+        >
+          {filter.trim().length < 2 ? (
+            <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+              Digite pelo menos 2 caracteres para buscar em todo o Drive.
+            </div>
+          ) : searchingGlobal ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              Buscando em todo o Google Drive...
+            </div>
+          ) : searchResults.length === 0 ? (
+            <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+              Nenhum arquivo ou pasta encontrado para &ldquo;{filter.trim()}&rdquo;.
+            </div>
+          ) : (
+            <div>
+              {searchTruncated && (
+                <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                  Mostrando os primeiros resultados. Refine o termo de busca para ver mais.
+                </div>
+              )}
+              {searchResults.map((item) => {
+                const secLabel =
+                  SECTIONS.find((s) => s.id === item.section)?.label ?? item.section;
+                return (
+                  <div
+                    key={`${item.section}-${item.driveFileId}`}
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 last:border-b-0 hover:bg-slate-50 dark:border-slate-800/80 dark:hover:bg-slate-800/40"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      {item.isFolder ? (
+                        <Folder className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+                      ) : item.isGoogleDoc ? (
+                        <FileText className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" aria-hidden="true" />
+                      ) : (
+                        <File className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {item.name}
+                          </span>
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            {secLabel}
+                          </span>
+                        </div>
+                        {item.localRelPath && (
+                          <div className="truncate text-xs text-slate-500 dark:text-slate-400">
+                            {item.localRelPath}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SyncStateBadge state={item.syncState} isGoogleDoc={item.isGoogleDoc} />
+                      <button
+                        type="button"
+                        onClick={() => handleGoToSearchResult(item)}
+                        className="rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-50 dark:border-blue-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-blue-950/50"
+                      >
+                        Ir para pasta
+                      </button>
+                      {isSafeHttpUrl(item.webViewLink) && (
+                        <a
+                          href={item.webViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                        >
+                          Abrir na web
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Mover ${item.name} para lixeira`}
+                        onClick={() => setTrashTarget(item)}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : viewMode === 'list' ? (
         <div
           role="tree"
           aria-label={`Arquivos e pastas em ${activeSectionMeta.label}`}
@@ -830,6 +1200,106 @@ export function SelectiveSyncTab({ account, onAccountUpdated }: SelectiveSyncTab
             >
               {saving && <Loader2 className="h-4 w-4 animate-spin" />}
               Confirmar Seleção
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* New Folder Modal */}
+      <Modal
+        open={newFolderOpen}
+        onClose={() => setNewFolderOpen(false)}
+        title={`Nova pasta em ${breadcrumbs[breadcrumbs.length - 1]?.name ?? 'Meu Drive'}`}
+        description="A pasta será criada diretamente no Google Drive na localização atual."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <div>
+            <label
+              htmlFor="new-folder-name"
+              className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+            >
+              Nome da pasta
+            </label>
+            <input
+              id="new-folder-name"
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleCreateFolder();
+                }
+              }}
+              placeholder="Ex.: Relatórios 2026"
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          {newFolderError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
+            >
+              {newFolderError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setNewFolderOpen(false)}
+              className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={creatingFolder}
+              onClick={() => void handleCreateFolder()}
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {creatingFolder && <Loader2 className="h-4 w-4 animate-spin" />}
+              Criar Pasta
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Confirm Trash Modal */}
+      <Modal
+        open={Boolean(trashTarget)}
+        onClose={() => setTrashTarget(null)}
+        title="Mover para a lixeira?"
+        description="O item será movido para a lixeira do Google Drive e poderá ser restaurado por lá."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-700 dark:text-slate-300">
+            Tem certeza que deseja mover{' '}
+            <strong className="text-slate-900 dark:text-slate-100">
+              {trashTarget?.name}
+            </strong>{' '}
+            para a lixeira?
+          </p>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setTrashTarget(null)}
+              className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={trashing}
+              onClick={() => void handleConfirmTrash()}
+              className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            >
+              {trashing && <Loader2 className="h-4 w-4 animate-spin" />}
+              Mover para Lixeira
             </button>
           </div>
         </div>

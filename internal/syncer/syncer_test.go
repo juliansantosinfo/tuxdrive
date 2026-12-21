@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 
 	"github.com/tuxdrive/tuxdrive/internal/crypto"
 	"github.com/tuxdrive/tuxdrive/internal/drive"
@@ -785,5 +788,52 @@ func TestScanLocalTreeUsesBaselineStatCache(t *testing.T) {
 	}
 	if got := localMap[rel]; got.md5Hex != newRealMD5 {
 		t.Fatalf("expected real MD5 %q after size change, got %q", newRealMD5, got.md5Hex)
+	}
+}
+
+func TestInotifyLimitDetectionAndRecursiveWatcher(t *testing.T) {
+	if !isInotifyLimitError(syscall.ENOSPC) {
+		t.Fatal("expected ENOSPC to be detected as inotify limit error")
+	}
+	if !isInotifyLimitError(syscall.EMFILE) {
+		t.Fatal("expected EMFILE to be detected as inotify limit error")
+	}
+	if !isInotifyLimitError(errors.New("inotify_add_watch: no space left on device")) {
+		t.Fatal("expected 'no space left on device' to be detected")
+	}
+	if !isInotifyLimitError(errors.New("too many open files")) {
+		t.Fatal("expected 'too many open files' to be detected")
+	}
+	if isInotifyLimitError(errors.New("permission denied")) {
+		t.Fatal("did not expect permission denied to be detected as inotify limit")
+	}
+
+	root := t.TempDir()
+	nested := filepath.Join(root, "a", "b", "c")
+	ignored := filepath.Join(root, InternalDir, "trash")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("MkdirAll nested: %v", err)
+	}
+	if err := os.MkdirAll(ignored, 0o755); err != nil {
+		t.Fatalf("MkdirAll ignored: %v", err)
+	}
+
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	defer w.Close()
+
+	if err := addWatcherDirsRecursive(w, root); err != nil {
+		t.Fatalf("addWatcherDirsRecursive: %v", err)
+	}
+	watchList := w.WatchList()
+	if len(watchList) < 4 {
+		t.Fatalf("expected at least 4 watched dirs (root, a, a/b, a/b/c), got %v", watchList)
+	}
+	for _, wp := range watchList {
+		if strings.Contains(wp, InternalDir) {
+			t.Fatalf("did not expect %s to be watched: %q", InternalDir, wp)
+		}
 	}
 }
