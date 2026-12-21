@@ -147,19 +147,19 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) (retErr erro
 		return err
 	}
 
-	// 2. Scan local filesystem
-	localMap, err := scanLocalTree(acc.LocalRootPath, matcher)
-	if err != nil {
-		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
-		return err
-	}
-
-	// 3. Index baseline items and open conflicts
+	// 2. Index baseline items and open conflicts before scanning local filesystem
 	baselineByDriveID := make(map[string]store.SyncItem, len(baselineItems))
 	baselineByRelPath := make(map[string]store.SyncItem, len(baselineItems))
 	for _, it := range baselineItems {
 		baselineByDriveID[it.DriveFileID] = it
 		baselineByRelPath[it.LocalRelPath] = it
+	}
+
+	// 3. Scan local filesystem (reusing baseline MD5 when size+mtimeNs match)
+	localMap, err := scanLocalTree(acc.LocalRootPath, matcher, baselineByRelPath)
+	if err != nil {
+		_ = e.Store.UpdateAccountStatus(acc.ID, "error", err.Error())
+		return err
 	}
 
 	openConflicts, _ := e.Store.ListConflicts("open", acc.ID)
@@ -385,8 +385,14 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string) (retErr erro
 	})
 
 	// 7. Upload new local items (folders first sequentially, then files via worker pool)
+	// Refresh baselineByRelPath from SQLite so newly downloaded/updated files also hit the stat cache.
+	if latestItems, lErr := e.Store.ListSyncItems(acc.ID); lErr == nil {
+		for _, it := range latestItems {
+			baselineByRelPath[it.LocalRelPath] = it
+		}
+	}
 	// Refresh localMap so newly downloaded files aren't re-uploaded
-	localMap, err = scanLocalTree(acc.LocalRootPath, matcher)
+	localMap, err = scanLocalTree(acc.LocalRootPath, matcher, baselineByRelPath)
 	if err == nil {
 		var newLocalDirs []localFileInfo
 		var newLocalFiles []localFileInfo
@@ -625,7 +631,7 @@ func (e *Engine) buildRemoteSnapshot(ctx context.Context, client drive.Client, a
 	return result, nil
 }
 
-func scanLocalTree(root string, matcher *ignore.Matcher) (map[string]localFileInfo, error) {
+func scanLocalTree(root string, matcher *ignore.Matcher, baseline map[string]store.SyncItem) (map[string]localFileInfo, error) {
 	out := make(map[string]localFileInfo)
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -651,6 +657,25 @@ func scanLocalTree(root string, matcher *ignore.Matcher) (map[string]localFileIn
 		if d.IsDir() {
 			out[relSlash] = localFileInfo{relPath: relSlash, absPath: p, isDir: true}
 			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			size := info.Size()
+			mtimeNs := info.ModTime().UnixNano()
+			if base, ok := baseline[relSlash]; ok &&
+				!base.IsFolder &&
+				base.BaselineMD5 != "" &&
+				base.BaselineLocalSize == size &&
+				base.BaselineLocalMtimeNs == mtimeNs {
+				out[relSlash] = localFileInfo{
+					relPath: relSlash,
+					absPath: p,
+					isDir:   false,
+					size:    size,
+					mtimeNs: mtimeNs,
+					md5Hex:  base.BaselineMD5,
+				}
+				return nil
+			}
 		}
 		md5Hex, size, mtimeNs, err := fileDigest(p)
 		if err != nil {

@@ -1,7 +1,7 @@
 export PATH := /var/lib/openbot/OpenBot/Shared/toolchains/go/bin:/var/lib/openbot/OpenBot/Shared/toolchains/node/bin:$(PATH)
 
 BINARY := dist/tuxdrive
-VERSION := 1.4.2
+VERSION := 1.4.3
 
 LDFLAGS := -s -w
 ifneq ($(strip $(TUXDRIVE_OAUTH_CLIENT_ID)),)

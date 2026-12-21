@@ -719,3 +719,71 @@ func TestStartRecoversStaleSyncingAccount(t *testing.T) {
 		t.Fatalf("expected SyncAllActive to run at least 1 sync cycle, got %+v", m)
 	}
 }
+
+func TestScanLocalTreeUsesBaselineStatCache(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, SectionMyDrive)
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	rel := SectionMyDrive + "/cached.bin"
+	abs := filepath.Join(subDir, "cached.bin")
+	if err := os.WriteFile(abs, []byte("original-content"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	realMD5, size, mtimeNs, err := fileDigest(abs)
+	if err != nil {
+		t.Fatalf("fileDigest: %v", err)
+	}
+
+	// (a) Same size + mtimeNs must reuse BaselineMD5 without re-reading disk.
+	// Use a sentinel MD5 to prove scanLocalTree returned the cached baseline value.
+	sentinelMD5 := "deadbeefdeadbeefdeadbeefdeadbeef"
+	baseline := map[string]store.SyncItem{
+		rel: {
+			LocalRelPath:         rel,
+			IsFolder:             false,
+			BaselineMD5:          sentinelMD5,
+			BaselineLocalSize:    size,
+			BaselineLocalMtimeNs: mtimeNs,
+		},
+	}
+
+	localMap, err := scanLocalTree(root, nil, baseline)
+	if err != nil {
+		t.Fatalf("scanLocalTree cached: %v", err)
+	}
+	if got := localMap[rel]; got.md5Hex != sentinelMD5 {
+		t.Fatalf("expected cached sentinel MD5 %q when size+mtime match, got %q", sentinelMD5, got.md5Hex)
+	}
+
+	// (b) Different mtimeNs must recompute real MD5 from disk.
+	newTime := time.Unix(0, mtimeNs).Add(2 * time.Second)
+	if err := os.Chtimes(abs, newTime, newTime); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	localMap, err = scanLocalTree(root, nil, baseline)
+	if err != nil {
+		t.Fatalf("scanLocalTree mtime changed: %v", err)
+	}
+	if got := localMap[rel]; got.md5Hex != realMD5 {
+		t.Fatalf("expected real MD5 %q after mtime change, got %q", realMD5, got.md5Hex)
+	}
+
+	// (c) Different size must recompute real MD5 from disk.
+	if err := os.WriteFile(abs, []byte("modified-content-longer"), 0o600); err != nil {
+		t.Fatalf("WriteFile modified: %v", err)
+	}
+	newRealMD5, _, _, err := fileDigest(abs)
+	if err != nil {
+		t.Fatalf("fileDigest modified: %v", err)
+	}
+	localMap, err = scanLocalTree(root, nil, baseline)
+	if err != nil {
+		t.Fatalf("scanLocalTree size changed: %v", err)
+	}
+	if got := localMap[rel]; got.md5Hex != newRealMD5 {
+		t.Fatalf("expected real MD5 %q after size change, got %q", newRealMD5, got.md5Hex)
+	}
+}
